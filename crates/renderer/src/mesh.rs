@@ -43,11 +43,12 @@ impl GpuMesh {
         for face in &model.faces {
             let base = vertices.len() as u32;
 
-            // Compute face normal as fallback
+            // Fallback face normal: outward for counter-clockwise faces, the
+            // winding the forward pass treats as front-facing.
             let v0 = model.vertices[face[0].v];
             let v1 = model.vertices[face[1].v];
             let v2 = model.vertices[face[2].v];
-            let face_normal = (v2 - v0).cross(v1 - v0).normalize();
+            let face_normal = (v1 - v0).cross(v2 - v0).normalize();
 
             for fv in face {
                 let position = model.vertices[fv.v];

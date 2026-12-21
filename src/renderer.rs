@@ -9,6 +9,25 @@ use std::str::FromStr;
 const EPSILON: f32 = 1e-6;
 const DEFAULT_BACKGROUND: Rgb<u8> = Rgb([18, 20, 24]);
 
+/// Default direction from the scene toward the light, in world space:
+/// upper right, in front of the model.
+pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(1.0, 1.0, 1.0);
+
+/// Fraction of direct diffuse light that remains inside a shadow.
+const SHADOW_FLOOR: f32 = 0.35;
+
+/// Fraction of the drawable frame (per side) left empty around the
+/// normalized model, so default renders keep a margin.
+const FRAME_MARGIN: f32 = 0.08;
+
+/// Generated vertex normals smooth across an edge only when the two faces'
+/// normals differ by less than this angle; sharper edges stay hard.
+pub const SMOOTHING_CREASE_DEGREES: f32 = 60.0;
+
+fn default_light_dir() -> Vec3 {
+    DEFAULT_LIGHT_DIR.normalize()
+}
+
 /// Parsed face vertex: indices into vertex/texcoord/normal arrays (0-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaceVertex {
@@ -76,12 +95,104 @@ impl Model {
         Some(ModelBounds { min, max })
     }
 
+    /// Geometric normal of a face. Faces wound counter-clockwise when seen
+    /// from outside get an outward normal, which is the OBJ convention and
+    /// what authored `vn` normals use.
     pub fn face_normal(&self, face_idx: usize) -> Vec3 {
         let face = self.faces[face_idx];
         let v0 = self.vertices[face[0].v];
         let v1 = self.vertices[face[1].v];
         let v2 = self.vertices[face[2].v];
-        safe_normal((v2 - v0).cross(v1 - v0), Vec3::Z)
+        safe_normal((v1 - v0).cross(v2 - v0), Vec3::Z)
+    }
+
+    /// Give every face vertex that has no `vn` a smooth normal, using a
+    /// crease angle: the normals of faces sharing the vertex's position are
+    /// averaged, weighted by each face's angle at that corner, but only for
+    /// faces within `SMOOTHING_CREASE_DEGREES` of this face. Sharper edges
+    /// stay hard. Vertices with identical coordinates are welded, so meshes
+    /// with duplicated seam vertices still shade smoothly across the seam.
+    pub fn generate_missing_normals(&mut self) {
+        self.generate_missing_normals_with_groups(None);
+    }
+
+    /// As `generate_missing_normals`, but when the OBJ file declared
+    /// smoothing groups (`s`), they decide instead of the crease angle: a
+    /// face smooths only with faces of its own group, and a face in no group
+    /// (`s off` or `s 0`) stays flat. `groups` is indexed by face.
+    fn generate_missing_normals_with_groups(&mut self, groups: Option<&[Option<u32>]>) {
+        if self.faces.iter().flatten().all(|fv| fv.vn.is_some()) {
+            return;
+        }
+        // Adding +0.0 turns -0.0 into +0.0, so "-0.000000" and "0.000000"
+        // copies of a seam vertex weld together.
+        let key = |v: Vec3| {
+            [
+                (v.x + 0.0).to_bits(),
+                (v.y + 0.0).to_bits(),
+                (v.z + 0.0).to_bits(),
+            ]
+        };
+        let face_normals: Vec<Vec3> = (0..self.faces.len())
+            .map(|face_idx| self.face_normal(face_idx))
+            .collect();
+
+        // Every face corner at each welded position, with its angle weight.
+        let mut corners: HashMap<[u32; 3], Vec<(usize, f32)>> = HashMap::new();
+        for (face_idx, face) in self.faces.iter().enumerate() {
+            let p = face.map(|fv| self.vertices[fv.v]);
+            for i in 0..3 {
+                let (u, v) = (p[(i + 1) % 3] - p[i], p[(i + 2) % 3] - p[i]);
+                let scale = u.length() * v.length();
+                // Zero-area and sliver faces have no reliable normal: skip them.
+                let angle = if scale > 0.0 && u.cross(v).length() > 1e-6 * scale {
+                    (u.dot(v) / scale).clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                };
+                if angle.is_finite() && angle > 0.0 {
+                    corners
+                        .entry(key(p[i]))
+                        .or_default()
+                        .push((face_idx, angle));
+                }
+            }
+        }
+
+        let cos_crease = SMOOTHING_CREASE_DEGREES.to_radians().cos();
+        let group_of = |face_idx: usize| groups.map(|g| g.get(face_idx).copied().flatten());
+        let mut generated: HashMap<[u32; 3], usize> = HashMap::new();
+        for face_idx in 0..self.faces.len() {
+            let own = face_normals[face_idx];
+            for vert_idx in 0..3 {
+                if self.faces[face_idx][vert_idx].vn.is_some() {
+                    continue;
+                }
+                let normal = match group_of(face_idx) {
+                    // Smoothing groups declared, and this face is in none.
+                    Some(None) => own,
+                    own_group => {
+                        let position = key(self.vertices[self.faces[face_idx][vert_idx].v]);
+                        let sum = corners
+                            .get(&position)
+                            .into_iter()
+                            .flatten()
+                            .filter(|&&(other, _)| match own_group {
+                                Some(group) => group_of(other) == Some(group),
+                                None => face_normals[other].dot(own) >= cos_crease,
+                            })
+                            .map(|&(other, angle)| face_normals[other] * angle)
+                            .sum::<Vec3>();
+                        safe_normal(sum, own)
+                    }
+                };
+                let normal_idx = *generated.entry(key(normal)).or_insert_with(|| {
+                    self.normals.push(normal);
+                    self.normals.len() - 1
+                });
+                self.faces[face_idx][vert_idx].vn = Some(normal_idx);
+            }
+        }
     }
 
     pub fn vertex_normal(&self, face_idx: usize, vert_idx: usize) -> Vec3 {
@@ -121,6 +232,11 @@ fn load_obj(path: &Path) -> Result<Model, String> {
     let mut mtllibs = Vec::new();
     let mut current_material: Option<String> = None;
     let mut face_material_names = Vec::new();
+    // Smoothing groups (`s`): None is `s off` / `s 0`. Only used when the
+    // file declares at least one.
+    let mut current_group: Option<u32> = None;
+    let mut declares_groups = false;
+    let mut face_groups = Vec::new();
 
     for (line_idx, line_result) in reader.lines().enumerate() {
         let line_num = line_idx + 1;
@@ -181,6 +297,13 @@ fn load_obj(path: &Path) -> Result<Model, String> {
                 })?;
                 current_material = Some(name.to_string());
             }
+            "s" => {
+                declares_groups = true;
+                current_group = parts
+                    .next()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|&group| group != 0);
+            }
             "f" => {
                 let face_verts = parts
                     .map(|part| {
@@ -205,6 +328,7 @@ fn load_obj(path: &Path) -> Result<Model, String> {
                 for i in 1..face_verts.len() - 1 {
                     faces.push([face_verts[0], face_verts[i], face_verts[i + 1]]);
                     face_material_names.push(current_material.clone());
+                    face_groups.push(current_group);
                 }
             }
             _ => {}
@@ -232,14 +356,16 @@ fn load_obj(path: &Path) -> Result<Model, String> {
         .map(|name| name.and_then(|name| material_indices.get(&name).copied()))
         .collect();
 
-    Ok(Model {
+    let mut model = Model {
         vertices,
         texcoords,
         normals,
         faces,
         materials,
         face_materials,
-    })
+    };
+    model.generate_missing_normals_with_groups(declares_groups.then_some(face_groups.as_slice()));
+    Ok(model)
 }
 
 fn load_mtl_libraries(paths: &[PathBuf]) -> Result<Vec<ObjMaterial>, String> {
@@ -526,12 +652,10 @@ fn resolve_obj_index(
     Ok(resolved)
 }
 
+/// Normalize `v`, or return `fallback` when `v` is zero or not finite. The
+/// test is relative, so vectors from tiny models still normalize.
 fn safe_normal(v: Vec3, fallback: Vec3) -> Vec3 {
-    if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.length_squared() > EPSILON {
-        v.normalize()
-    } else {
-        fallback
-    }
+    v.try_normalize().unwrap_or(fallback)
 }
 
 fn put_pixel_checked(image: &mut RgbImage, x: i32, y: i32, colour: Rgb<u8>) {
@@ -835,6 +959,9 @@ pub trait Shader {
     fn vertex(&mut self, face_idx: usize, vert_idx: usize) -> Vec3;
     /// Compute fragment color given barycentric coordinates. Return None to discard.
     fn fragment(&self, bc: Vec3) -> Option<Fragment>;
+    /// Called before a face's vertices with that face's material (OBJ `usemtl`).
+    /// Shaders that ignore materials can keep the default no-op.
+    fn set_material(&mut self, _material: Material) {}
 }
 
 /// Rasterize a triangle using a shader, with z-buffer.
@@ -888,6 +1015,13 @@ pub fn triangle_shader_perspective_with_state(
     );
 }
 
+/// Rasterize one (possibly clipped) primitive.
+///
+/// `reciprocal_w` holds 1/w of the primitive's own vertices, and
+/// `source_barycentric` places each of those vertices inside the original,
+/// unclipped face. Barycentrics are first made perspective-correct within
+/// the primitive and only then mapped back to the source face, so varyings
+/// stay correct when clipping has replaced a face's vertices.
 fn triangle_shader_perspective_with_render_state(
     screen_coords: &[Vec3; 3],
     source_barycentric: [Vec3; 3],
@@ -918,11 +1052,11 @@ fn triangle_shader_perspective_with_render_state(
                 let z = bc.x * v0.z + bc.y * v1.z + bc.z * v2.z;
                 let idx = x as usize + y as usize * width as usize;
                 if depth_passes(z, zbuffer[idx], render_state.depth) {
-                    let source_bc = source_barycentric[0] * bc.x
-                        + source_barycentric[1] * bc.y
-                        + source_barycentric[2] * bc.z;
-                    let corrected = perspective_correct_barycentric(source_bc, reciprocal_w);
-                    if let Some(fragment) = shader.fragment(corrected) {
+                    let corrected = perspective_correct_barycentric(bc, reciprocal_w);
+                    let source_bc = source_barycentric[0] * corrected.x
+                        + source_barycentric[1] * corrected.y
+                        + source_barycentric[2] * corrected.z;
+                    if let Some(fragment) = shader.fragment(source_bc) {
                         if render_state.depth.write_enabled {
                             zbuffer[idx] = z;
                         }
@@ -1056,15 +1190,48 @@ fn raster_bounds(
 }
 
 // --- Built-in shaders ---
+//
+// Lighting is evaluated in view space: the eye sits at the origin, normals
+// are moved by the inverse transpose of the model-view matrix, and
+// `light_dir` is the direction from the surface toward the light, already
+// rotated into view space by `render_model`.
 
-/// Gouraud shader: per-vertex lighting interpolated across the triangle.
+/// Diffuse (n.l) and Blinn-Phong specular terms for one surface point. All
+/// vectors are in view space; `light` points from the surface to the light.
+fn blinn_phong(normal: Vec3, light: Vec3, view_pos: Vec3, shininess: f32) -> (f32, f32) {
+    let n_dot_l = normal.dot(light);
+    if n_dot_l <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let to_eye = safe_normal(-view_pos, Vec3::Z);
+    let half = safe_normal(light + to_eye, normal);
+    let specular = normal.dot(half).max(0.0).powf(shininess.max(1.0));
+    (n_dot_l, specular)
+}
+
+fn normal_matrix(model_view: Mat4) -> Mat4 {
+    model_view.inverse().transpose()
+}
+
+fn interpolate<T>(values: [T; 3], bc: Vec3) -> T
+where
+    T: Copy + std::ops::Mul<f32, Output = T> + std::ops::Add<Output = T>,
+{
+    values[0] * bc.x + values[1] * bc.y + values[2] * bc.z
+}
+
+/// Gouraud shader: per-vertex diffuse and specular lighting interpolated
+/// across the triangle.
 pub struct GouraudShader<'a> {
     pub model: &'a Model,
     pub transform: Mat4,
     pub model_view: Mat4,
+    /// Direction toward the light, in view space.
     pub light_dir: Vec3,
     pub material: Material,
     pub varying_intensity: [f32; 3],
+    pub varying_specular: [f32; 3],
+    normal_matrix: Mat4,
 }
 
 impl<'a> GouraudShader<'a> {
@@ -1079,9 +1246,11 @@ impl<'a> GouraudShader<'a> {
             model,
             transform,
             model_view,
-            light_dir: safe_normal(light_dir, Vec3::new(1.0, 1.0, -1.0).normalize()),
+            light_dir: safe_normal(light_dir, default_light_dir()),
             material,
             varying_intensity: [0.0; 3],
+            varying_specular: [0.0; 3],
+            normal_matrix: normal_matrix(model_view),
         }
     }
 }
@@ -1091,23 +1260,27 @@ impl Shader for GouraudShader<'_> {
         let face = &self.model.faces[face_idx];
         let v = self.model.vertices[face[vert_idx].v];
         let normal = self.model.vertex_normal(face_idx, vert_idx);
-
-        let normal_matrix = self.model_view.inverse().transpose();
-        let n = safe_normal(transform_vector(&normal_matrix, normal), Vec3::Z);
-        self.varying_intensity[vert_idx] = n.dot(self.light_dir).max(0.0);
+        let n = safe_normal(transform_vector(&self.normal_matrix, normal), Vec3::Z);
+        let view_pos = transform_point(&self.model_view, v);
+        let (diffuse, specular) = blinn_phong(n, self.light_dir, view_pos, self.material.shininess);
+        self.varying_intensity[vert_idx] = diffuse;
+        self.varying_specular[vert_idx] = specular;
 
         transform_point(&self.transform, v)
     }
 
     fn fragment(&self, bc: Vec3) -> Option<Fragment> {
-        let intensity = self.varying_intensity[0] * bc.x
-            + self.varying_intensity[1] * bc.y
-            + self.varying_intensity[2] * bc.z;
-        let colour = shade_material(self.material.base_color, self.material, intensity, 0.0);
-        if colour == Rgb([0, 0, 0]) {
-            return None;
-        }
+        let colour = shade_material(
+            self.material.base_color,
+            self.material,
+            interpolate(self.varying_intensity, bc),
+            interpolate(self.varying_specular, bc),
+        );
         Some(Fragment::new(colour, self.material.alpha))
+    }
+
+    fn set_material(&mut self, material: Material) {
+        self.material = material;
     }
 }
 
@@ -1116,14 +1289,17 @@ pub struct TextureShader<'a> {
     pub model: &'a Model,
     pub transform: Mat4,
     pub model_view: Mat4,
+    /// Direction toward the light, in view space.
     pub light_dir: Vec3,
     pub diffuse: Option<&'a RgbImage>,
     pub diffuse_mipmaps: Option<&'a [RgbImage]>,
     pub sampler: TextureSampler,
     pub material: Material,
     pub varying_intensity: [f32; 3],
+    pub varying_specular: [f32; 3],
     pub varying_uv: [Vec2; 3],
     pub varying_screen_pos: [Vec2; 3],
+    normal_matrix: Mat4,
 }
 
 impl<'a> TextureShader<'a> {
@@ -1142,14 +1318,16 @@ impl<'a> TextureShader<'a> {
             model,
             transform,
             model_view,
-            light_dir: safe_normal(light_dir, Vec3::new(1.0, 1.0, -1.0).normalize()),
+            light_dir: safe_normal(light_dir, default_light_dir()),
             diffuse,
             diffuse_mipmaps,
             sampler,
             material,
             varying_intensity: [0.0; 3],
+            varying_specular: [0.0; 3],
             varying_uv: [Vec2::ZERO; 3],
             varying_screen_pos: [Vec2::ZERO; 3],
+            normal_matrix: normal_matrix(model_view),
         }
     }
 }
@@ -1159,14 +1337,17 @@ impl Shader for TextureShader<'_> {
         let face = &self.model.faces[face_idx];
         let v = self.model.vertices[face[vert_idx].v];
 
-        if let Some(ti) = face[vert_idx].vt {
-            self.varying_uv[vert_idx] = self.model.texcoords[ti];
-        }
+        self.varying_uv[vert_idx] = face[vert_idx]
+            .vt
+            .map(|ti| self.model.texcoords[ti])
+            .unwrap_or(Vec2::ZERO);
 
         let normal = self.model.vertex_normal(face_idx, vert_idx);
-        let normal_matrix = self.model_view.inverse().transpose();
-        let n = safe_normal(transform_vector(&normal_matrix, normal), Vec3::Z);
-        self.varying_intensity[vert_idx] = n.dot(self.light_dir).max(0.0);
+        let n = safe_normal(transform_vector(&self.normal_matrix, normal), Vec3::Z);
+        let view_pos = transform_point(&self.model_view, v);
+        let (diffuse, specular) = blinn_phong(n, self.light_dir, view_pos, self.material.shininess);
+        self.varying_intensity[vert_idx] = diffuse;
+        self.varying_specular[vert_idx] = specular;
 
         let screen = transform_point(&self.transform, v);
         self.varying_screen_pos[vert_idx] = screen.truncate();
@@ -1174,21 +1355,12 @@ impl Shader for TextureShader<'_> {
     }
 
     fn fragment(&self, bc: Vec3) -> Option<Fragment> {
-        let intensity = self.varying_intensity[0] * bc.x
-            + self.varying_intensity[1] * bc.y
-            + self.varying_intensity[2] * bc.z;
-        if intensity <= 0.0 && self.material.ambient <= 0.0 {
-            return None;
-        }
-
         let base = if let Some(tex) = self.diffuse {
-            let uv =
-                self.varying_uv[0] * bc.x + self.varying_uv[1] * bc.y + self.varying_uv[2] * bc.z;
             tint_rgb(
                 sample_texture_with_mipmaps(
                     tex,
                     self.diffuse_mipmaps,
-                    uv,
+                    interpolate(self.varying_uv, bc),
                     self.sampler,
                     triangle_lod(
                         self.varying_uv,
@@ -1203,17 +1375,28 @@ impl Shader for TextureShader<'_> {
             self.material.base_color
         };
         Some(Fragment::new(
-            shade_material(base, self.material, intensity, 0.0),
+            shade_material(
+                base,
+                self.material,
+                interpolate(self.varying_intensity, bc),
+                interpolate(self.varying_specular, bc),
+            ),
             self.material.alpha,
         ))
     }
+
+    fn set_material(&mut self, material: Material) {
+        self.material = material;
+    }
 }
 
-/// Normal mapping shader: uses tangent-space normal map for per-pixel lighting.
+/// Normal mapping shader: per-pixel lighting with a tangent-space normal map,
+/// built on the interpolated vertex normal.
 pub struct NormalMapShader<'a> {
     pub model: &'a Model,
     pub transform: Mat4,
     pub model_view: Mat4,
+    /// Direction toward the light, in view space.
     pub light_dir: Vec3,
     pub diffuse: Option<&'a RgbImage>,
     pub normal_map: &'a RgbImage,
@@ -1223,7 +1406,10 @@ pub struct NormalMapShader<'a> {
     pub material: Material,
     pub varying_uv: [Vec2; 3],
     pub varying_pos: [Vec3; 3],
+    pub varying_normal: [Vec3; 3],
+    pub varying_view_pos: [Vec3; 3],
     pub varying_screen_pos: [Vec2; 3],
+    normal_matrix: Mat4,
 }
 
 impl<'a> NormalMapShader<'a> {
@@ -1244,7 +1430,7 @@ impl<'a> NormalMapShader<'a> {
             model,
             transform,
             model_view,
-            light_dir: safe_normal(light_dir, Vec3::new(1.0, 1.0, -1.0).normalize()),
+            light_dir: safe_normal(light_dir, default_light_dir()),
             diffuse,
             normal_map,
             diffuse_mipmaps,
@@ -1253,8 +1439,42 @@ impl<'a> NormalMapShader<'a> {
             material,
             varying_uv: [Vec2::ZERO; 3],
             varying_pos: [Vec3::ZERO; 3],
+            varying_normal: [Vec3::Z; 3],
+            varying_view_pos: [Vec3::ZERO; 3],
             varying_screen_pos: [Vec2::ZERO; 3],
+            normal_matrix: normal_matrix(model_view),
         }
+    }
+
+    /// Perturb the interpolated surface normal (model space) by the
+    /// tangent-space normal-map sample, using the triangle's UV gradients.
+    fn mapped_normal(&self, surface_normal: Vec3, tangent_normal: Vec3) -> Vec3 {
+        let dp1 = self.varying_pos[1] - self.varying_pos[0];
+        let dp2 = self.varying_pos[2] - self.varying_pos[0];
+        let duv1 = self.varying_uv[1] - self.varying_uv[0];
+        let duv2 = self.varying_uv[2] - self.varying_uv[0];
+        let det = duv1.x * duv2.y - duv1.y * duv2.x;
+        if det.abs() < 1e-10 {
+            return surface_normal;
+        }
+        let inv_det = 1.0 / det;
+        let raw_tangent = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+        let raw_bitangent = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+        // Gram-Schmidt against the smooth normal, keeping the UV handedness.
+        let tangent = safe_normal(
+            raw_tangent - surface_normal * surface_normal.dot(raw_tangent),
+            Vec3::X,
+        );
+        let mut bitangent = surface_normal.cross(tangent);
+        if bitangent.dot(raw_bitangent) < 0.0 {
+            bitangent = -bitangent;
+        }
+        safe_normal(
+            tangent * tangent_normal.x
+                + bitangent * tangent_normal.y
+                + surface_normal * tangent_normal.z,
+            surface_normal,
+        )
     }
 }
 
@@ -1263,10 +1483,12 @@ impl Shader for NormalMapShader<'_> {
         let face = &self.model.faces[face_idx];
         let v = self.model.vertices[face[vert_idx].v];
         self.varying_pos[vert_idx] = v;
-
-        if let Some(ti) = face[vert_idx].vt {
-            self.varying_uv[vert_idx] = self.model.texcoords[ti];
-        }
+        self.varying_normal[vert_idx] = self.model.vertex_normal(face_idx, vert_idx);
+        self.varying_view_pos[vert_idx] = transform_point(&self.model_view, v);
+        self.varying_uv[vert_idx] = face[vert_idx]
+            .vt
+            .map(|ti| self.model.texcoords[ti])
+            .unwrap_or(Vec2::ZERO);
 
         let screen = transform_point(&self.transform, v);
         self.varying_screen_pos[vert_idx] = screen.truncate();
@@ -1274,7 +1496,7 @@ impl Shader for NormalMapShader<'_> {
     }
 
     fn fragment(&self, bc: Vec3) -> Option<Fragment> {
-        let uv = self.varying_uv[0] * bc.x + self.varying_uv[1] * bc.y + self.varying_uv[2] * bc.z;
+        let uv = interpolate(self.varying_uv, bc);
 
         let normal_lod = triangle_lod(
             self.varying_uv,
@@ -1295,33 +1517,20 @@ impl Shader for NormalMapShader<'_> {
             np[2] as f32 / 255.0 * 2.0 - 1.0,
         );
 
-        let dp1 = self.varying_pos[1] - self.varying_pos[0];
-        let dp2 = self.varying_pos[2] - self.varying_pos[0];
-        let duv1 = self.varying_uv[1] - self.varying_uv[0];
-        let duv2 = self.varying_uv[2] - self.varying_uv[0];
-        let face_normal = safe_normal(dp1.cross(dp2), Vec3::Z);
-        let det = duv1.x * duv2.y - duv1.y * duv2.x;
-
-        let world_normal = if det.abs() < 1e-10 {
-            face_normal
-        } else {
-            let inv_det = 1.0 / det;
-            let tangent = safe_normal((dp1 * duv2.y - dp2 * duv1.y) * inv_det, Vec3::X);
-            let bitangent = safe_normal((dp2 * duv1.x - dp1 * duv2.x) * inv_det, Vec3::Y);
-            safe_normal(
-                tangent * tangent_normal.x
-                    + bitangent * tangent_normal.y
-                    + face_normal * tangent_normal.z,
-                face_normal,
-            )
-        };
-
-        let normal_matrix = self.model_view.inverse().transpose();
-        let n = safe_normal(transform_vector(&normal_matrix, world_normal), Vec3::Z);
-        let intensity = n.dot(self.light_dir).max(0.0);
-        if intensity <= 0.0 && self.material.ambient <= 0.0 {
-            return None;
-        }
+        let face_normal = safe_normal(
+            (self.varying_pos[1] - self.varying_pos[0])
+                .cross(self.varying_pos[2] - self.varying_pos[0]),
+            Vec3::Z,
+        );
+        let surface_normal = safe_normal(interpolate(self.varying_normal, bc), face_normal);
+        let model_normal = self.mapped_normal(surface_normal, tangent_normal);
+        let n = safe_normal(transform_vector(&self.normal_matrix, model_normal), Vec3::Z);
+        let (diffuse, specular) = blinn_phong(
+            n,
+            self.light_dir,
+            interpolate(self.varying_view_pos, bc),
+            self.material.shininess,
+        );
 
         let base = self
             .diffuse
@@ -1344,9 +1553,13 @@ impl Shader for NormalMapShader<'_> {
             })
             .unwrap_or(self.material.base_color);
         Some(Fragment::new(
-            shade_material(base, self.material, intensity, 0.0),
+            shade_material(base, self.material, diffuse, specular),
             self.material.alpha,
         ))
+    }
+
+    fn set_material(&mut self, material: Material) {
+        self.material = material;
     }
 }
 
@@ -1356,6 +1569,7 @@ pub struct NormalDebugShader<'a> {
     pub transform: Mat4,
     pub model_view: Mat4,
     pub varying_normal: [Vec3; 3],
+    normal_matrix: Mat4,
 }
 
 impl<'a> NormalDebugShader<'a> {
@@ -1365,6 +1579,7 @@ impl<'a> NormalDebugShader<'a> {
             transform,
             model_view,
             varying_normal: [Vec3::Z; 3],
+            normal_matrix: normal_matrix(model_view),
         }
     }
 }
@@ -1374,19 +1589,13 @@ impl Shader for NormalDebugShader<'_> {
         let face = &self.model.faces[face_idx];
         let v = self.model.vertices[face[vert_idx].v];
         let normal = self.model.vertex_normal(face_idx, vert_idx);
-        let normal_matrix = self.model_view.inverse().transpose();
         self.varying_normal[vert_idx] =
-            safe_normal(transform_vector(&normal_matrix, normal), Vec3::Z);
+            safe_normal(transform_vector(&self.normal_matrix, normal), Vec3::Z);
         transform_point(&self.transform, v)
     }
 
     fn fragment(&self, bc: Vec3) -> Option<Fragment> {
-        let normal = safe_normal(
-            self.varying_normal[0] * bc.x
-                + self.varying_normal[1] * bc.y
-                + self.varying_normal[2] * bc.z,
-            Vec3::Z,
-        );
+        let normal = safe_normal(interpolate(self.varying_normal, bc), Vec3::Z);
         Some(Fragment::opaque(Rgb([
             ((normal.x * 0.5 + 0.5) * 255.0) as u8,
             ((normal.y * 0.5 + 0.5) * 255.0) as u8,
@@ -1420,6 +1629,7 @@ pub struct ShadowShader<'a> {
     pub transform: Mat4,
     pub model_view: Mat4,
     pub shadow_transform: Mat4,
+    /// Direction toward the light, in view space.
     pub light_dir: Vec3,
     pub shadow_buffer: &'a [f32],
     pub shadow_width: u32,
@@ -1427,7 +1637,9 @@ pub struct ShadowShader<'a> {
     pub shadow_options: ShadowOptions,
     pub material: Material,
     pub varying_intensity: [f32; 3],
+    pub varying_specular: [f32; 3],
     pub varying_world_pos: [Vec3; 3],
+    normal_matrix: Mat4,
 }
 
 impl<'a> ShadowShader<'a> {
@@ -1449,14 +1661,16 @@ impl<'a> ShadowShader<'a> {
             transform,
             model_view,
             shadow_transform,
-            light_dir: safe_normal(light_dir, Vec3::new(1.0, 1.0, -1.0).normalize()),
+            light_dir: safe_normal(light_dir, default_light_dir()),
             shadow_buffer,
             shadow_width,
             shadow_height,
             shadow_options,
             material,
             varying_intensity: [0.0; 3],
+            varying_specular: [0.0; 3],
             varying_world_pos: [Vec3::ZERO; 3],
+            normal_matrix: normal_matrix(model_view),
         }
     }
 }
@@ -1468,46 +1682,51 @@ impl Shader for ShadowShader<'_> {
         self.varying_world_pos[vert_idx] = v;
 
         let normal = self.model.vertex_normal(face_idx, vert_idx);
-        let normal_matrix = self.model_view.inverse().transpose();
-        let n = safe_normal(transform_vector(&normal_matrix, normal), Vec3::Z);
-        self.varying_intensity[vert_idx] = n.dot(self.light_dir).max(0.0);
+        let n = safe_normal(transform_vector(&self.normal_matrix, normal), Vec3::Z);
+        let view_pos = transform_point(&self.model_view, v);
+        let (diffuse, specular) = blinn_phong(n, self.light_dir, view_pos, self.material.shininess);
+        self.varying_intensity[vert_idx] = diffuse;
+        self.varying_specular[vert_idx] = specular;
 
         transform_point(&self.transform, v)
     }
 
     fn fragment(&self, bc: Vec3) -> Option<Fragment> {
-        let intensity = self.varying_intensity[0] * bc.x
-            + self.varying_intensity[1] * bc.y
-            + self.varying_intensity[2] * bc.z;
-        if intensity <= 0.0 && self.material.ambient <= 0.0 {
-            return None;
-        }
+        let intensity = interpolate(self.varying_intensity, bc);
+        let specular = interpolate(self.varying_specular, bc);
 
-        let world_pos = self.varying_world_pos[0] * bc.x
-            + self.varying_world_pos[1] * bc.y
-            + self.varying_world_pos[2] * bc.z;
-        let shadow_coord = transform_point(&self.shadow_transform, world_pos);
-
-        let shadow = sample_shadow(
-            self.shadow_buffer,
-            self.shadow_width,
-            self.shadow_height,
-            shadow_coord,
-            self.shadow_options,
-        );
+        // Surfaces turned away from the light get no direct light to block.
+        let visibility = if intensity > 0.0 || specular > 0.0 {
+            let world_pos = interpolate(self.varying_world_pos, bc);
+            sample_shadow(
+                self.shadow_buffer,
+                self.shadow_width,
+                self.shadow_height,
+                transform_point(&self.shadow_transform, world_pos),
+                self.shadow_options,
+            )
+        } else {
+            1.0
+        };
 
         Some(Fragment::new(
             shade_material(
                 self.material.base_color,
                 self.material,
-                intensity * shadow,
-                0.0,
+                intensity * (SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * visibility),
+                specular * visibility,
             ),
             self.material.alpha,
         ))
     }
+
+    fn set_material(&mut self, material: Material) {
+        self.material = material;
+    }
 }
 
+/// Fraction of the light that reaches `shadow_coord` (shadow-map screen
+/// space): 1 is fully lit, 0 fully in shadow.
 fn sample_shadow(
     shadow_buffer: &[f32],
     width: u32,
@@ -1515,8 +1734,9 @@ fn sample_shadow(
     shadow_coord: Vec3,
     options: ShadowOptions,
 ) -> f32 {
-    let sx = shadow_coord.x.round() as i32;
-    let sy = shadow_coord.y.round() as i32;
+    // Texel (sx, sy) covers [sx, sx + 1) x [sy, sy + 1).
+    let sx = shadow_coord.x.floor() as i32;
+    let sy = shadow_coord.y.floor() as i32;
 
     match options.filter {
         ShadowFilter::None => sample_shadow_tap(
@@ -1530,7 +1750,6 @@ fn sample_shadow(
         ),
         ShadowFilter::Pcf => {
             let mut lit = 0.0;
-            let mut samples = 0.0;
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     lit += sample_shadow_tap(
@@ -1542,10 +1761,9 @@ fn sample_shadow(
                         shadow_coord.z,
                         options.bias,
                     );
-                    samples += 1.0;
                 }
             }
-            lit / samples
+            lit / 9.0
         }
     }
 }
@@ -1563,8 +1781,9 @@ fn sample_shadow_tap(
         return 1.0;
     }
     let idx = sx as usize + sy as usize * width as usize;
+    // Larger depth is nearer the light.
     if shadow_buffer[idx].is_finite() && shadow_buffer[idx] > receiver_z + bias {
-        0.35
+        0.0
     } else {
         1.0
     }
@@ -1581,7 +1800,7 @@ pub fn compute_ssao(
     radius: i32,
     num_samples: usize,
 ) -> Vec<f32> {
-    let mut ao = vec![1.0f32; (width * height) as usize];
+    let mut ao = vec![1.0f32; width as usize * height as usize];
 
     for y in 0..height as i32 {
         for x in 0..width as i32 {
@@ -1590,6 +1809,34 @@ pub fn compute_ssao(
             if !z.is_finite() {
                 continue;
             }
+
+            // Local depth slope, so samples are compared against the
+            // surface's tangent plane and an open tilted surface is not
+            // mistaken for an occluded one. Of the two one-sided differences
+            // the smaller is used, so a depth jump to another surface on one
+            // side does not tilt the plane.
+            let depth_at = |sx: i32, sy: i32| -> Option<f32> {
+                if sx < 0 || sx >= width as i32 || sy < 0 || sy >= height as i32 {
+                    return None;
+                }
+                let d = zbuffer[sx as usize + sy as usize * width as usize];
+                d.is_finite().then_some(d)
+            };
+            let slope = |before: Option<f32>, after: Option<f32>| match (before, after) {
+                (Some(b), Some(a)) => {
+                    let (backward, forward) = (z - b, a - z);
+                    if backward.abs() <= forward.abs() {
+                        backward
+                    } else {
+                        forward
+                    }
+                }
+                (None, Some(a)) => a - z,
+                (Some(b), None) => z - b,
+                (None, None) => 0.0,
+            };
+            let gx = slope(depth_at(x - 1, y), depth_at(x + 1, y));
+            let gy = slope(depth_at(x, y - 1), depth_at(x, y + 1));
 
             let mut occlusion = 0.0f32;
             let mut samples = 0;
@@ -1606,7 +1853,9 @@ pub fn compute_ssao(
                     }
                     let sidx = sx as usize + sy as usize * width as usize;
                     let sz = zbuffer[sidx];
-                    if sz.is_finite() && sz > z + 0.5 {
+                    let tangent_plane = z + gx * dx as f32 + gy * dy as f32;
+                    // Larger depth is nearer: a sample above the plane occludes.
+                    if sz.is_finite() && sz > tangent_plane + 0.5 {
                         occlusion += 1.0;
                     }
                     samples += 1;
@@ -1868,7 +2117,7 @@ impl Default for Material {
     fn default() -> Self {
         Material {
             base_color: Rgb([220, 220, 220]),
-            ambient: 0.0,
+            ambient: 0.1,
             diffuse: 1.0,
             specular: 0.0,
             shininess: 32.0,
@@ -2036,12 +2285,17 @@ impl FromStr for RenderMode {
     }
 }
 
+/// Default camera position in normalized scene space (the model is scaled
+/// to a bounding radius of 2 around the origin).
+pub const DEFAULT_CAMERA_EYE: Vec3 = Vec3::new(0.0, 0.25, 3.0);
+
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
     pub mode: RenderMode,
     pub camera_eye: Option<Vec3>,
+    /// Direction from the scene toward the light, in world space.
     pub light_dir: Vec3,
     pub debug_outputs: bool,
     pub render_state: RenderState,
@@ -2050,7 +2304,12 @@ pub struct RenderOptions {
     pub normal_map: Option<RgbImage>,
     pub normal_map_mipmaps: Vec<RgbImage>,
     pub texture_sampler: TextureSampler,
+    /// Material for faces that have no entry in `face_materials`.
     pub material: Material,
+    /// Materials indexed like `Model::materials`. When non-empty, each face
+    /// is drawn with the entry its `usemtl` selected; when empty, every face
+    /// uses `material`.
+    pub face_materials: Vec<Material>,
     pub shadow: ShadowOptions,
     pub near_plane: f32,
     pub far_plane: f32,
@@ -2063,7 +2322,7 @@ impl Default for RenderOptions {
             height: 1024,
             mode: RenderMode::Shadow,
             camera_eye: None,
-            light_dir: Vec3::new(1.0, 1.0, -1.0).normalize(),
+            light_dir: default_light_dir(),
             debug_outputs: false,
             render_state: RenderState::default(),
             texture: None,
@@ -2072,6 +2331,7 @@ impl Default for RenderOptions {
             normal_map_mipmaps: Vec::new(),
             texture_sampler: TextureSampler::default(),
             material: Material::default(),
+            face_materials: Vec::new(),
             shadow: ShadowOptions::default(),
             near_plane: 0.01,
             far_plane: 1000.0,
@@ -2109,10 +2369,60 @@ struct RenderTransforms {
     model_view: Mat4,
     view_to_clip: Mat4,
     clip_to_screen: Mat4,
+    /// Direction toward the light, rotated into the camera's view space.
+    light_dir_view: Vec3,
     light_transform: Mat4,
     light_model_view: Mat4,
     light_view_to_clip: Mat4,
     light_clip_to_screen: Mat4,
+}
+
+/// Raster settings for one pass: render state, clip range and the materials
+/// that faces are drawn with.
+struct PassSettings<'a> {
+    render_state: RenderState,
+    near_plane: f32,
+    far_plane: f32,
+    material: Material,
+    face_materials: &'a [Material],
+}
+
+impl<'a> PassSettings<'a> {
+    fn main(options: &'a RenderOptions) -> Self {
+        PassSettings {
+            render_state: options.render_state,
+            near_plane: options.near_plane,
+            far_plane: options.far_plane,
+            material: options.material,
+            face_materials: &options.face_materials,
+        }
+    }
+
+    /// The shadow pass writes depth only. It ignores the main pass's culling,
+    /// scissor, depth flags, clear depth and blending, which describe how the
+    /// camera image is drawn, not what blocks the light.
+    fn shadow(options: &RenderOptions) -> PassSettings<'static> {
+        PassSettings {
+            render_state: RenderState {
+                color_write: false,
+                ..RenderState::default()
+            },
+            near_plane: options.near_plane,
+            far_plane: options.far_plane,
+            material: Material::default(),
+            face_materials: &[],
+        }
+    }
+
+    fn material_for_face(&self, model: &Model, face_idx: usize) -> Material {
+        model
+            .face_materials
+            .get(face_idx)
+            .copied()
+            .flatten()
+            .and_then(|idx| self.face_materials.get(idx).copied())
+            .unwrap_or(self.material)
+    }
 }
 
 pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
@@ -2120,31 +2430,25 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
     let height = options.height.max(1);
     let (shadow_width, shadow_height) = shadow_dimensions(options, width, height);
     let transforms = build_transforms(model, options, width, height, shadow_width, shadow_height);
+    let pass = PassSettings::main(options);
     let mut image = ImageBuffer::from_pixel(width, height, options.render_state.clear_color);
-    let mut zbuffer = vec![options.render_state.clear_depth; (width * height) as usize];
+    let mut zbuffer = vec![options.render_state.clear_depth; width as usize * height as usize];
     let mut debug = DebugImages::default();
 
     if options.mode == RenderMode::Wireframe
         || options.render_state.fill_mode == FillMode::Wireframe
     {
-        render_wireframe(model, &transforms, options, &mut image);
+        render_wireframe(model, &transforms, &pass, &mut image);
     } else {
         match options.mode {
             RenderMode::Wireframe => unreachable!("wireframe mode is handled before solid modes"),
-            RenderMode::Flat => render_flat(
-                model,
-                &transforms,
-                options,
-                options.light_dir,
-                &mut zbuffer,
-                &mut image,
-            ),
+            RenderMode::Flat => render_flat(model, &transforms, &pass, &mut zbuffer, &mut image),
             RenderMode::Gouraud => {
                 let mut shader = GouraudShader::new(
                     model,
                     transforms.transform,
                     transforms.model_view,
-                    options.light_dir,
+                    transforms.light_dir_view,
                     options.material,
                 );
                 render_shader(
@@ -2153,7 +2457,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     &mut shader,
                     &mut zbuffer,
                     &mut image,
-                    options,
+                    &pass,
                 );
             }
             RenderMode::Texture => {
@@ -2178,7 +2482,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     model,
                     transforms.transform,
                     transforms.model_view,
-                    options.light_dir,
+                    transforms.light_dir_view,
                     diffuse,
                     diffuse_mipmaps,
                     options.texture_sampler,
@@ -2190,7 +2494,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     &mut shader,
                     &mut zbuffer,
                     &mut image,
-                    options,
+                    &pass,
                 );
             }
             RenderMode::NormalMap => {
@@ -2227,7 +2531,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     model,
                     transforms.transform,
                     transforms.model_view,
-                    options.light_dir,
+                    transforms.light_dir_view,
                     diffuse,
                     normal_map,
                     diffuse_mipmaps,
@@ -2241,7 +2545,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     &mut shader,
                     &mut zbuffer,
                     &mut image,
-                    options,
+                    &pass,
                 );
             }
             RenderMode::NormalDebug => {
@@ -2253,7 +2557,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     &mut shader,
                     &mut zbuffer,
                     &mut image,
-                    options,
+                    &pass,
                 );
             }
             RenderMode::Shadow | RenderMode::Ssao => {
@@ -2272,7 +2576,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     transforms.transform,
                     transforms.model_view,
                     transforms.light_transform,
-                    options.light_dir,
+                    transforms.light_dir_view,
                     &shadow_zbuffer,
                     shadow_width,
                     shadow_height,
@@ -2285,7 +2589,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
                     &mut shader,
                     &mut zbuffer,
                     &mut image,
-                    options,
+                    &pass,
                 );
 
                 if options.mode == RenderMode::Ssao {
@@ -2305,7 +2609,7 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
             &transforms,
             width,
             height,
-            options,
+            &pass,
         ));
     }
     if options.debug_outputs && debug.depth.is_none() {
@@ -2329,6 +2633,21 @@ pub fn render_model(model: &Model, options: &RenderOptions) -> RenderOutput {
     }
 }
 
+/// Scale clip-space x and y so one view-space unit covers the same number of
+/// pixels horizontally and vertically, and the normalized model fits inside
+/// the shorter side with a `FRAME_MARGIN` border. Clipping then happens at
+/// the image edges, not at the margin.
+fn frame_fit(width: u32, height: u32) -> Mat4 {
+    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+    let short_side = width.min(height);
+    let fill = 1.0 - 2.0 * FRAME_MARGIN;
+    Mat4::from_scale(Vec3::new(
+        fill * short_side / width,
+        fill * short_side / height,
+        1.0,
+    ))
+}
+
 fn build_transforms(
     model: &Model,
     options: &RenderOptions,
@@ -2346,41 +2665,23 @@ fn build_transforms(
     let model_matrix =
         Mat4::from_scale(Vec3::splat(model_scale)) * Mat4::from_translation(-model_center);
 
-    let eye = options.camera_eye.unwrap_or(Vec3::new(0.0, 0.25, 3.0));
+    let eye = options.camera_eye.unwrap_or(DEFAULT_CAMERA_EYE);
     let center = Vec3::ZERO;
     let up = Vec3::Y;
     let view = lookat(eye, center, up);
     let distance = eye.distance(center).max(1.0);
-    let proj = projection(-1.0 / distance);
-    let margin_x = width as f32 * 0.08;
-    let margin_y = height as f32 * 0.08;
-    let vp = viewport(
-        margin_x,
-        margin_y,
-        width as f32 - margin_x * 2.0,
-        height as f32 - margin_y * 2.0,
-        255.0,
-    );
-    let view_to_clip = proj;
-    let clip_to_screen = vp;
+    let view_to_clip = frame_fit(width, height) * projection(-1.0 / distance);
+    let clip_to_screen = viewport(0.0, 0.0, width as f32, height as f32, 255.0);
     let transform = clip_to_screen * view_to_clip * view * model_matrix;
     let model_view = view * model_matrix;
 
-    let light_dir = safe_normal(options.light_dir, Vec3::new(1.0, 1.0, -1.0).normalize());
+    let light_dir = safe_normal(options.light_dir, default_light_dir());
+    let light_dir_view = safe_normal(transform_vector(&view, light_dir), Vec3::Z);
     let light_eye = light_dir * 3.0;
     let light_view = lookat(light_eye, center, up);
-    let light_proj = projection(-1.0 / light_eye.distance(center).max(1.0));
-    let shadow_margin_x = shadow_width as f32 * 0.08;
-    let shadow_margin_y = shadow_height as f32 * 0.08;
-    let shadow_vp = viewport(
-        shadow_margin_x,
-        shadow_margin_y,
-        shadow_width as f32 - shadow_margin_x * 2.0,
-        shadow_height as f32 - shadow_margin_y * 2.0,
-        255.0,
-    );
-    let light_view_to_clip = light_proj;
-    let light_clip_to_screen = shadow_vp;
+    let light_view_to_clip = frame_fit(shadow_width, shadow_height)
+        * projection(-1.0 / light_eye.distance(center).max(1.0));
+    let light_clip_to_screen = viewport(0.0, 0.0, shadow_width as f32, shadow_height as f32, 255.0);
     let light_transform = light_clip_to_screen * light_view_to_clip * light_view * model_matrix;
     let light_model_view = light_view * model_matrix;
     RenderTransforms {
@@ -2388,6 +2689,7 @@ fn build_transforms(
         model_view,
         view_to_clip,
         clip_to_screen,
+        light_dir_view,
         light_transform,
         light_model_view,
         light_view_to_clip,
@@ -2398,7 +2700,7 @@ fn build_transforms(
 fn render_wireframe(
     model: &Model,
     transforms: &RenderTransforms,
-    options: &RenderOptions,
+    pass: &PassSettings,
     image: &mut RgbImage,
 ) {
     let colour = Rgb([235, 238, 245]);
@@ -2407,13 +2709,13 @@ fn render_wireframe(
             model,
             transforms,
             face_idx,
-            options.near_plane,
-            options.far_plane,
+            pass.near_plane,
+            pass.far_plane,
         ) {
             if should_cull_screen_triangle_with_front_face(
                 &primitive.screen_coords,
-                options.render_state.cull_mode,
-                options.render_state.front_face,
+                pass.render_state.cull_mode,
+                pass.render_state.front_face,
             ) {
                 continue;
             }
@@ -2425,49 +2727,51 @@ fn render_wireframe(
                     primitive.screen_coords[edge.1].y.round() as i32,
                     image,
                     colour,
-                    options.render_state,
+                    pass.render_state,
                 );
             }
         }
     }
 }
 
+/// One colour per face: the face normal lit at the face's centroid.
 fn render_flat(
     model: &Model,
     transforms: &RenderTransforms,
-    options: &RenderOptions,
-    light_dir: Vec3,
+    pass: &PassSettings,
     zbuffer: &mut [f32],
     image: &mut RgbImage,
 ) {
-    let normal_matrix = transforms.model_view.inverse().transpose();
-    let light_dir = safe_normal(light_dir, Vec3::new(1.0, 1.0, -1.0).normalize());
+    let normal_matrix = normal_matrix(transforms.model_view);
     for face_idx in 0..model.faces.len() {
+        let material = pass.material_for_face(model, face_idx);
+        let centroid = model.faces[face_idx]
+            .iter()
+            .map(|fv| model.vertices[fv.v])
+            .sum::<Vec3>()
+            / 3.0;
         let normal = safe_normal(
             transform_vector(&normal_matrix, model.face_normal(face_idx)),
             Vec3::Z,
         );
-        let intensity = normal.dot(light_dir).max(0.0);
-        let shaded = shade_material(
-            options.material.base_color,
-            options.material,
-            intensity,
-            0.0,
+        let (diffuse, specular) = blinn_phong(
+            normal,
+            transforms.light_dir_view,
+            transform_point(&transforms.model_view, centroid),
+            material.shininess,
         );
-        if shaded == Rgb([0, 0, 0]) {
-            continue;
-        }
+        let shaded = shade_material(material.base_color, material, diffuse, specular);
         for primitive in clipped_primitives_for_face(
             model,
             transforms,
             face_idx,
-            options.near_plane,
-            options.far_plane,
+            pass.near_plane,
+            pass.far_plane,
         ) {
             if should_cull_screen_triangle_with_front_face(
                 &primitive.screen_coords,
-                options.render_state.cull_mode,
-                options.render_state.front_face,
+                pass.render_state.cull_mode,
+                pass.render_state.front_face,
             ) {
                 continue;
             }
@@ -2477,8 +2781,8 @@ fn render_flat(
                 primitive.screen_coords[2],
                 zbuffer,
                 image,
-                Fragment::new(shaded, options.material.alpha),
-                options.render_state,
+                Fragment::new(shaded, material.alpha),
+                pass.render_state,
             );
         }
     }
@@ -2490,48 +2794,38 @@ fn render_shader<S: Shader>(
     shader: &mut S,
     zbuffer: &mut [f32],
     image: &mut RgbImage,
-    options: &RenderOptions,
+    pass: &PassSettings,
 ) {
     for face_idx in 0..model.faces.len() {
-        let _: [Vec3; 3] = std::array::from_fn(|j| shader.vertex(face_idx, j));
-        let reciprocal_w = reciprocal_w_for_face(model, transforms.transform, face_idx);
+        shader.set_material(pass.material_for_face(model, face_idx));
+        for vert_idx in 0..3 {
+            shader.vertex(face_idx, vert_idx);
+        }
         for primitive in clipped_primitives_for_face(
             model,
             transforms,
             face_idx,
-            options.near_plane,
-            options.far_plane,
+            pass.near_plane,
+            pass.far_plane,
         ) {
             if should_cull_screen_triangle_with_front_face(
                 &primitive.screen_coords,
-                options.render_state.cull_mode,
-                options.render_state.front_face,
+                pass.render_state.cull_mode,
+                pass.render_state.front_face,
             ) {
                 continue;
             }
             triangle_shader_perspective_with_render_state(
                 &primitive.screen_coords,
                 primitive.source_barycentric,
-                reciprocal_w,
+                primitive.reciprocal_w,
                 shader,
                 zbuffer,
                 image,
-                options.render_state,
+                pass.render_state,
             );
         }
     }
-}
-
-fn reciprocal_w_for_face(model: &Model, transform: Mat4, face_idx: usize) -> [f32; 3] {
-    let face = model.faces[face_idx];
-    std::array::from_fn(|j| {
-        let clip = transform_homogeneous(&transform, model.vertices[face[j].v]);
-        if clip.w.abs() > EPSILON {
-            1.0 / clip.w
-        } else {
-            1.0
-        }
-    })
 }
 
 fn should_cull_screen_triangle_with_front_face(
@@ -2569,7 +2863,10 @@ struct ClippedVertex {
 #[derive(Clone, Copy, Debug)]
 struct ClippedPrimitive {
     screen_coords: [Vec3; 3],
+    /// Where each emitted vertex sits inside the original face.
     source_barycentric: [Vec3; 3],
+    /// 1/w of each emitted vertex, for perspective-correct interpolation.
+    reciprocal_w: [f32; 3],
 }
 
 fn clipped_primitives_for_face(
@@ -2593,6 +2890,14 @@ fn clipped_primitives_for_face(
                 clip_position_to_screen(tri[i].clip_pos, transforms.clip_to_screen)
             }),
             source_barycentric: std::array::from_fn(|i| tri[i].source_bc),
+            reciprocal_w: std::array::from_fn(|i| {
+                let w = tri[i].clip_pos.w;
+                if w.abs() > EPSILON {
+                    1.0 / w
+                } else {
+                    1.0 / EPSILON
+                }
+            }),
         })
         .collect()
 }
@@ -2832,8 +3137,9 @@ fn render_shadow_map(
     height: u32,
     options: &RenderOptions,
 ) -> Vec<f32> {
+    let pass = PassSettings::shadow(options);
     let mut shadow_image = ImageBuffer::new(width, height);
-    let mut shadow_zbuffer = vec![options.render_state.clear_depth; (width * height) as usize];
+    let mut shadow_zbuffer = vec![pass.render_state.clear_depth; width as usize * height as usize];
     let mut depth_shader = DepthShader {
         model,
         transform: transforms.light_transform,
@@ -2843,6 +3149,7 @@ fn render_shadow_map(
         model_view: transforms.light_model_view,
         view_to_clip: transforms.light_view_to_clip,
         clip_to_screen: transforms.light_clip_to_screen,
+        light_dir_view: Vec3::Z,
         light_transform: transforms.light_transform,
         light_model_view: transforms.light_model_view,
         light_view_to_clip: transforms.light_view_to_clip,
@@ -2854,7 +3161,7 @@ fn render_shadow_map(
         &mut depth_shader,
         &mut shadow_zbuffer,
         &mut shadow_image,
-        options,
+        &pass,
     );
     shadow_zbuffer
 }
@@ -2864,10 +3171,10 @@ fn render_normal_debug(
     transforms: &RenderTransforms,
     width: u32,
     height: u32,
-    options: &RenderOptions,
+    pass: &PassSettings,
 ) -> RgbImage {
     let mut image = ImageBuffer::from_pixel(width, height, DEFAULT_BACKGROUND);
-    let mut zbuffer = vec![f32::NEG_INFINITY; (width * height) as usize];
+    let mut zbuffer = vec![f32::NEG_INFINITY; width as usize * height as usize];
     let mut shader = NormalDebugShader::new(model, transforms.transform, transforms.model_view);
     render_shader(
         model,
@@ -2875,7 +3182,7 @@ fn render_normal_debug(
         &mut shader,
         &mut zbuffer,
         &mut image,
-        options,
+        pass,
     );
     image
 }
@@ -2931,32 +3238,37 @@ pub fn sample_texture_with_mipmaps(
     sample_texture_level(texture, uv, sampler)
 }
 
+/// Sample one texture level. Texel `i` covers `[i / size, (i + 1) / size)`
+/// in UV space with its centre at `(i + 0.5) / size`; v = 1 is the top row.
 fn sample_texture_level(texture: &RgbImage, uv: Vec2, sampler: TextureSampler) -> Rgb<u8> {
     let (tw, th) = texture.dimensions();
+    if tw == 0 || th == 0 {
+        return Rgb([0, 0, 0]);
+    }
     let (u, v) = match sampler.wrap {
         TextureWrap::Repeat => (uv.x.rem_euclid(1.0), uv.y.rem_euclid(1.0)),
         TextureWrap::Clamp => (uv.x.clamp(0.0, 1.0), uv.y.clamp(0.0, 1.0)),
     };
+    // Continuous texel coordinates, row 0 at the top of the image.
+    let x = u * tw as f32;
+    let y = (1.0 - v) * th as f32;
+    let texel = |ix: i64, iy: i64| {
+        let (ix, iy) = match sampler.wrap {
+            TextureWrap::Repeat => (ix.rem_euclid(tw as i64), iy.rem_euclid(th as i64)),
+            TextureWrap::Clamp => (ix.clamp(0, tw as i64 - 1), iy.clamp(0, th as i64 - 1)),
+        };
+        *texture.get_pixel(ix as u32, iy as u32)
+    };
     match sampler.filter {
-        TextureFilter::Nearest => {
-            let tx = (u * (tw - 1) as f32).round() as u32;
-            let ty = ((1.0 - v) * (th - 1) as f32).round() as u32;
-            *texture.get_pixel(tx, ty)
-        }
+        TextureFilter::Nearest => texel(x.floor() as i64, y.floor() as i64),
         TextureFilter::Linear | TextureFilter::Mipmap => {
-            let x = u * (tw - 1) as f32;
-            let y = (1.0 - v) * (th - 1) as f32;
-            let x0 = x.floor() as u32;
-            let y0 = y.floor() as u32;
-            let x1 = (x0 + 1).min(tw - 1);
-            let y1 = (y0 + 1).min(th - 1);
-            let tx = x - x.floor();
-            let ty = y - y.floor();
-            let c00 = *texture.get_pixel(x0, y0);
-            let c10 = *texture.get_pixel(x1, y0);
-            let c01 = *texture.get_pixel(x0, y1);
-            let c11 = *texture.get_pixel(x1, y1);
-            lerp_rgb(lerp_rgb(c00, c10, tx), lerp_rgb(c01, c11, tx), ty)
+            let x = x - 0.5;
+            let y = y - 0.5;
+            let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+            let (tx, ty) = (x - x.floor(), y - y.floor());
+            let top = lerp_rgb(texel(x0, y0), texel(x0 + 1, y0), tx);
+            let bottom = lerp_rgb(texel(x0, y0 + 1), texel(x0 + 1, y0 + 1), tx);
+            lerp_rgb(top, bottom, ty)
         }
     }
 }
@@ -3026,15 +3338,17 @@ fn tint_rgb(pixel: Rgb<u8>, tint: Rgb<u8>) -> Rgb<u8> {
     ])
 }
 
+/// Combine ambient, diffuse and specular light into an 8-bit colour.
+/// `diffuse_intensity` is n.l and `specular_term` the already-raised
+/// Blinn-Phong factor; both are scaled by the material's coefficients.
 fn shade_material(
     base: Rgb<u8>,
     material: Material,
     diffuse_intensity: f32,
-    specular: f32,
+    specular_term: f32,
 ) -> Rgb<u8> {
     let diffuse = diffuse_intensity.max(0.0) * material.diffuse.max(0.0);
-    let specular =
-        specular.max(0.0).powf(material.shininess.max(1.0) / 32.0) * material.specular.max(0.0);
+    let specular = specular_term.max(0.0) * material.specular.max(0.0);
     let factor = (material.ambient.max(0.0) + diffuse).clamp(0.0, 1.0);
     Rgb([
         (base[0] as f32 * factor + 255.0 * specular).clamp(0.0, 255.0) as u8,
@@ -3093,23 +3407,29 @@ fn flip_debug_images(debug: &mut DebugImages) {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A file-name stem no other test, in this run or a concurrent one,
+    /// uses. Tests run in parallel, and on macOS the system clock only
+    /// resolves microseconds, so a timestamp alone can collide.
+    fn unique_temp_id() -> String {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
 
     fn temp_obj(contents: &str) -> String {
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let id = unique_temp_id();
         let path = std::env::temp_dir().join(format!("octo-render-test-{id}.obj"));
         fs::write(&path, contents).unwrap();
         path.to_string_lossy().into_owned()
     }
 
     fn temp_asset_pair(obj_contents: &str, mtl_contents: &str) -> String {
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let id = unique_temp_id();
         let dir = std::env::temp_dir();
         let obj_path = dir.join(format!("octo-render-test-{id}.obj"));
         let mtl_path = dir.join(format!("octo-render-test-{id}.mtl"));
@@ -3128,7 +3448,7 @@ mod tests {
                 Vec3::new(0.0, 0.6, 0.0),
             ],
             texcoords: Vec::new(),
-            normals: vec![Vec3::new(0.0, 0.0, -1.0)],
+            normals: vec![Vec3::new(0.0, 0.0, 1.0)],
             faces: vec![[
                 FaceVertex {
                     v: 0,
@@ -3472,7 +3792,9 @@ map_Bump normal-checker.ppm
             },
             1.0,
         );
-        assert_eq!(sampled, Rgb([40, 40, 40]));
+        // uv (0.25, 0.75) is the centre of level 1's top-left texel, the
+        // average of level 0's (0,0,0), (40,0,20), (0,40,20) and (40,40,40).
+        assert_eq!(sampled, Rgb([20, 20, 20]));
     }
 
     #[test]
@@ -3581,7 +3903,7 @@ map_Bump normal-checker.ppm
             height: 64,
             mode: RenderMode::Flat,
             camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
-            light_dir: Vec3::new(0.0, 0.0, -1.0),
+            light_dir: Vec3::new(0.0, 0.0, 1.0),
             render_state: RenderState {
                 clear_color: clear,
                 scissor: Some(ScissorRect {
@@ -3612,7 +3934,7 @@ map_Bump normal-checker.ppm
             height: 32,
             mode: RenderMode::Flat,
             camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
-            light_dir: Vec3::new(0.0, 0.0, -1.0),
+            light_dir: Vec3::new(0.0, 0.0, 1.0),
             render_state: RenderState {
                 clear_color: clear,
                 color_write: false,
@@ -3651,7 +3973,7 @@ map_Bump normal-checker.ppm
             height: 64,
             mode: RenderMode::Shadow,
             camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
-            light_dir: Vec3::new(0.0, 0.0, -1.0),
+            light_dir: Vec3::new(0.0, 0.0, 1.0),
             debug_outputs: true,
             shadow: ShadowOptions {
                 size: 32,
@@ -3671,7 +3993,7 @@ map_Bump normal-checker.ppm
             height: 64,
             mode: RenderMode::Ssao,
             camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
-            light_dir: Vec3::new(0.0, 0.0, -1.0),
+            light_dir: Vec3::new(0.0, 0.0, 1.0),
             debug_outputs: true,
             ..RenderOptions::default()
         };
@@ -3693,72 +4015,200 @@ map_Bump normal-checker.ppm
         assert!((corrected.x + corrected.y + corrected.z - 1.0).abs() < EPSILON);
     }
 
-    #[test]
-    fn flat_render_golden_checksum_stays_stable() {
-        let options = RenderOptions {
-            width: 64,
-            height: 64,
-            mode: RenderMode::Flat,
-            camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
-            light_dir: Vec3::new(0.0, 0.0, -1.0),
-            debug_outputs: true,
+    // --- Golden images: one or more per render mode ---
+    //
+    // Goldens live in tests/golden/. After an intended change to rendering,
+    // regenerate them with `UPDATE_GOLDENS=1 cargo test -p octo-render --lib golden`
+    // and inspect every changed image before committing it.
+
+    /// Channel difference allowed per pixel.
+    const GOLDEN_TOLERANCE: u8 = 2;
+    /// Share of pixels allowed past the tolerance, for silhouette pixels whose
+    /// coverage can flip with last-bit float differences between platforms.
+    const GOLDEN_OUTLIER_FRACTION: f32 = 0.0025;
+
+    fn assert_matches_golden(name: &str, actual: &RgbImage) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(format!("{name}.png"));
+        if std::env::var_os("UPDATE_GOLDENS").is_some() {
+            actual.save(&path).unwrap();
+            return;
+        }
+        let expected = image::open(&path)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "cannot read golden {}: {err}; regenerate with UPDATE_GOLDENS=1",
+                    path.display()
+                )
+            })
+            .to_rgb8();
+        assert_eq!(actual.dimensions(), expected.dimensions(), "{name}: size");
+        let mut outliers = Vec::new();
+        for (idx, (a, e)) in actual.pixels().zip(expected.pixels()).enumerate() {
+            let delta = (0..3).map(|c| a[c].abs_diff(e[c])).max().unwrap();
+            if delta > GOLDEN_TOLERANCE {
+                outliers.push((idx, delta, *a, *e));
+            }
+        }
+        let allowed = (actual.len() as f32 / 3.0 * GOLDEN_OUTLIER_FRACTION).floor() as usize;
+        assert!(
+            outliers.len() <= allowed,
+            "{name}: {} pixels differ by more than {GOLDEN_TOLERANCE} (at most {allowed} allowed); first: {:?}",
+            outliers.len(),
+            outliers.first()
+        );
+    }
+
+    fn teapot() -> Model {
+        Model::load("resources/teapot.obj").unwrap()
+    }
+
+    fn golden_options(mode: RenderMode, size: u32) -> RenderOptions {
+        RenderOptions {
+            width: size,
+            height: size,
+            mode,
             ..RenderOptions::default()
+        }
+    }
+
+    #[test]
+    fn golden_wireframe_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::Wireframe, 64));
+        assert_matches_golden("wireframe-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_flat_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::Flat, 64));
+        assert_matches_golden("flat-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_flat_triangle() {
+        let options = RenderOptions {
+            camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
+            light_dir: Vec3::new(0.0, 0.0, 1.0),
+            ..golden_options(RenderMode::Flat, 64)
         };
         let output = render_model(&tiny_model(), &options);
-        assert_eq!(output.image.dimensions(), (64, 64));
-        assert_eq!(image_checksum(&output.image), 2_577_244);
-        assert!(output.debug.depth.is_some());
-        assert!(output.debug.normals.is_some());
+        assert_matches_golden("flat-triangle-64", &output.image);
     }
 
     #[test]
-    fn teapot_flat_render_matches_golden_image_with_tolerance() {
-        let model = Model::load("resources/teapot.obj").unwrap();
+    fn golden_gouraud_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::Gouraud, 64));
+        assert_matches_golden("gouraud-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_normal_debug_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::NormalDebug, 64));
+        assert_matches_golden("normal-debug-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_shadow_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::Shadow, 64));
+        assert_matches_golden("shadow-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_shadow_pcf_teapot() {
         let options = RenderOptions {
-            width: 64,
-            height: 64,
-            mode: RenderMode::Flat,
-            camera_eye: Some(Vec3::new(0.0, 0.25, 3.0)),
-            light_dir: Vec3::new(1.0, 1.0, -1.0),
-            debug_outputs: false,
-            ..RenderOptions::default()
+            shadow: ShadowOptions {
+                filter: ShadowFilter::Pcf,
+                ..ShadowOptions::default()
+            },
+            ..golden_options(RenderMode::Shadow, 64)
         };
+        let output = render_model(&teapot(), &options);
+        assert_matches_golden("shadow-pcf-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_ssao_teapot() {
+        let output = render_model(&teapot(), &golden_options(RenderMode::Ssao, 64));
+        assert_matches_golden("ssao-teapot-64", &output.image);
+    }
+
+    #[test]
+    fn golden_normal_map_quad() {
+        let options = RenderOptions {
+            light_dir: Vec3::new(1.0, 1.0, 1.0),
+            texture: Some(image::open("resources/checker.ppm").unwrap().to_rgb8()),
+            normal_map: Some(
+                image::open("resources/normal-checker.ppm")
+                    .unwrap()
+                    .to_rgb8(),
+            ),
+            texture_sampler: TextureSampler {
+                wrap: TextureWrap::Repeat,
+                filter: TextureFilter::Linear,
+            },
+            ..golden_options(RenderMode::NormalMap, 64)
+        };
+        let model = Model::load("resources/textured-quad.obj").unwrap();
         let output = render_model(&model, &options);
-        let golden = image::load_from_memory(include_bytes!("../tests/golden/flat-teapot-64.png"))
-            .unwrap()
-            .to_rgb8();
-        assert_images_close(&output.image, &golden, 1);
+        assert_matches_golden("normal-map-quad-64", &output.image);
     }
 
     #[test]
-    fn mtl_textured_quad_matches_golden_image_with_tolerance() {
+    fn golden_mtl_textured_quad() {
         let output = render_material_quad(TextureFilter::Nearest, BlendMode::Off, None);
-        let golden =
-            image::load_from_memory(include_bytes!("../tests/golden/material-quad-32.png"))
-                .unwrap()
-                .to_rgb8();
-        assert_images_close(&output, &golden, 1);
+        assert_matches_golden("material-quad-32", &output);
     }
 
     #[test]
-    fn alpha_blended_quad_matches_golden_image_with_tolerance() {
+    fn golden_alpha_blended_quad() {
         let output = render_material_quad(TextureFilter::Nearest, BlendMode::Alpha, Some(0.45));
-        let golden =
-            image::load_from_memory(include_bytes!("../tests/golden/material-quad-alpha-32.png"))
-                .unwrap()
-                .to_rgb8();
-        assert_images_close(&output, &golden, 1);
+        assert_matches_golden("material-quad-alpha-32", &output);
     }
 
     #[test]
-    fn mipmapped_quad_matches_golden_image_with_tolerance() {
-        let output = render_material_quad(TextureFilter::Mipmap, BlendMode::Off, None);
-        let golden = image::load_from_memory(include_bytes!(
-            "../tests/golden/material-quad-mipmap-32.png"
-        ))
-        .unwrap()
-        .to_rgb8();
-        assert_images_close(&output, &golden, 1);
+    fn golden_mipmapped_quad_is_minified() {
+        // A 64x64 one-texel checker drawn about 20 px wide: the selected mip
+        // level is well above 0, so this golden differs from bilinear.
+        let mut model = empty_model();
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ],
+            Some(Vec3::Z),
+            None,
+        );
+        let fine = ImageBuffer::from_fn(64, 64, |x, y| {
+            if (x + y) % 2 == 0 {
+                Rgb([240, 240, 240])
+            } else {
+                Rgb([40, 70, 140])
+            }
+        });
+        let render = |filter: TextureFilter| {
+            render_model(
+                &model,
+                &RenderOptions {
+                    camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
+                    light_dir: Vec3::Z,
+                    texture_mipmaps: build_mipmaps(&fine),
+                    texture: Some(fine.clone()),
+                    texture_sampler: TextureSampler {
+                        wrap: TextureWrap::Repeat,
+                        filter,
+                    },
+                    ..golden_options(RenderMode::Texture, 24)
+                },
+            )
+            .image
+        };
+        let mipmapped = render(TextureFilter::Mipmap);
+        assert!(mipmapped != render(TextureFilter::Linear));
+        assert_matches_golden("fine-checker-mipmap-24", &mipmapped);
     }
 
     fn render_material_quad(
@@ -3808,23 +4258,888 @@ map_Bump normal-checker.ppm
         render_model(&model, &options).image
     }
 
-    fn image_checksum(image: &RgbImage) -> u64 {
-        image
-            .pixels()
-            .map(|p| p[0] as u64 + p[1] as u64 * 3 + p[2] as u64 * 7)
-            .sum()
+    // --- Regression tests for the December 2026 audit findings ---
+
+    fn empty_model() -> Model {
+        Model {
+            vertices: Vec::new(),
+            texcoords: Vec::new(),
+            normals: Vec::new(),
+            faces: Vec::new(),
+            materials: Vec::new(),
+            face_materials: Vec::new(),
+        }
     }
 
-    fn assert_images_close(actual: &RgbImage, expected: &RgbImage, tolerance: u8) {
-        assert_eq!(actual.dimensions(), expected.dimensions());
-        for (idx, (actual, expected)) in actual.pixels().zip(expected.pixels()).enumerate() {
-            for channel in 0..3 {
-                let delta = actual[channel].abs_diff(expected[channel]);
+    /// Append a UV-mapped quad. `corners` run counter-clockwise when seen
+    /// from the side the quad faces.
+    fn push_quad(
+        model: &mut Model,
+        corners: [Vec3; 4],
+        normal: Option<Vec3>,
+        material: Option<usize>,
+    ) {
+        let base_v = model.vertices.len();
+        let base_t = model.texcoords.len();
+        model.vertices.extend(corners);
+        model.texcoords.extend([
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]);
+        let vn = normal.map(|n| {
+            model.normals.push(n.normalize());
+            model.normals.len() - 1
+        });
+        let fv = |i: usize| FaceVertex {
+            v: base_v + i,
+            vt: Some(base_t + i),
+            vn,
+        };
+        model.faces.push([fv(0), fv(1), fv(2)]);
+        model.faces.push([fv(0), fv(2), fv(3)]);
+        model.face_materials.extend([material, material]);
+    }
+
+    /// Unit sphere with outward-facing (counter-clockwise) triangles.
+    fn sphere_model(rings: usize, segments: usize, with_normals: bool) -> Model {
+        let mut vertices = Vec::new();
+        for r in 0..=rings {
+            let theta = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..segments {
+                let phi = std::f32::consts::TAU * s as f32 / segments as f32;
+                vertices.push(Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.cos(),
+                    theta.sin() * phi.sin(),
+                ));
+            }
+        }
+        let idx = |r: usize, s: usize| r * segments + s % segments;
+        let mut faces = Vec::new();
+        for r in 0..rings {
+            for s in 0..segments {
+                for [a, b, c] in [
+                    [idx(r, s), idx(r + 1, s), idx(r, s + 1)],
+                    [idx(r, s + 1), idx(r + 1, s), idx(r + 1, s + 1)],
+                ] {
+                    let (pa, pb, pc) = (vertices[a], vertices[b], vertices[c]);
+                    let n = (pb - pa).cross(pc - pa);
+                    if n.length_squared() < 1e-12 {
+                        continue;
+                    }
+                    let [a, b, c] = if n.dot(pa + pb + pc) >= 0.0 {
+                        [a, b, c]
+                    } else {
+                        [a, c, b]
+                    };
+                    faces.push([a, b, c].map(|v| FaceVertex {
+                        v,
+                        vt: None,
+                        vn: with_normals.then_some(v),
+                    }));
+                }
+            }
+        }
+        let normals = if with_normals {
+            vertices.iter().map(|v| v.normalize()).collect()
+        } else {
+            Vec::new()
+        };
+        let face_materials = vec![None; faces.len()];
+        Model {
+            vertices,
+            texcoords: Vec::new(),
+            normals,
+            faces,
+            materials: Vec::new(),
+            face_materials,
+        }
+    }
+
+    /// Round-trip a model through the OBJ loader (positions and faces only).
+    fn reload_without_normals(model: &Model) -> Model {
+        let mut text = String::new();
+        for v in &model.vertices {
+            text.push_str(&format!("v {} {} {}\n", v.x, v.y, v.z));
+        }
+        for face in &model.faces {
+            text.push_str(&format!(
+                "f {} {} {}\n",
+                face[0].v + 1,
+                face[1].v + 1,
+                face[2].v + 1
+            ));
+        }
+        Model::load(temp_obj(&text)).unwrap()
+    }
+
+    fn render_with(
+        model: &Model,
+        mode: RenderMode,
+        size: (u32, u32),
+        camera: Vec3,
+        light: Vec3,
+        material: Material,
+    ) -> RgbImage {
+        render_model(
+            model,
+            &RenderOptions {
+                width: size.0,
+                height: size.1,
+                mode,
+                camera_eye: Some(camera),
+                light_dir: light,
+                material,
+                ..RenderOptions::default()
+            },
+        )
+        .image
+    }
+
+    fn luminance(pixel: &Rgb<u8>) -> f32 {
+        0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32
+    }
+
+    /// Brightness-weighted centroid of the non-background pixels, relative to
+    /// the image centre, with +y pointing up.
+    fn brightness_offset(image: &RgbImage) -> Vec2 {
+        let (mut sx, mut sy, mut sw) = (0.0, 0.0, 0.0);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if *pixel == DEFAULT_BACKGROUND {
+                continue;
+            }
+            let w = luminance(pixel);
+            sx += w * (x as f32 + 0.5);
+            sy += w * (y as f32 + 0.5);
+            sw += w;
+        }
+        assert!(sw > 0.0, "image has no lit pixels");
+        Vec2::new(
+            sx / sw - image.width() as f32 / 2.0,
+            image.height() as f32 / 2.0 - sy / sw,
+        )
+    }
+
+    fn foreground_bounds(image: &RgbImage) -> (u32, u32) {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0, u32::MAX, 0);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if *pixel != DEFAULT_BACKGROUND {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        assert!(min_x <= max_x, "image is empty");
+        (max_x - min_x + 1, max_y - min_y + 1)
+    }
+
+    fn unlit_material() -> Material {
+        Material {
+            ambient: 0.0,
+            ..Material::default()
+        }
+    }
+
+    #[test]
+    fn every_lit_mode_lights_the_side_facing_the_light() {
+        let with_normals = sphere_model(24, 48, true);
+        let without_normals = reload_without_normals(&sphere_model(24, 48, false));
+        let light = Vec3::new(1.0, 1.0, 1.0);
+        let camera = Vec3::new(0.0, 0.0, 3.0);
+        for (name, model, mode) in [
+            ("flat", &without_normals, RenderMode::Flat),
+            ("gouraud with vn", &with_normals, RenderMode::Gouraud),
+            ("gouraud without vn", &without_normals, RenderMode::Gouraud),
+            ("texture", &with_normals, RenderMode::Texture),
+            ("normal-map", &with_normals, RenderMode::NormalMap),
+            ("shadow", &without_normals, RenderMode::Shadow),
+        ] {
+            let image = render_with(model, mode, (96, 96), camera, light, unlit_material());
+            let offset = brightness_offset(&image);
+            assert!(
+                offset.x > 3.0 && offset.y > 3.0,
+                "{name}: brightness centroid at {offset:?}, expected the upper right"
+            );
+        }
+    }
+
+    #[test]
+    fn light_direction_stays_fixed_in_world_space_when_the_camera_moves() {
+        let model = sphere_model(24, 48, true);
+        for mode in [RenderMode::Flat, RenderMode::Gouraud, RenderMode::Shadow] {
+            let front = render_with(
+                &model,
+                mode,
+                (96, 96),
+                Vec3::new(0.0, 0.0, 3.0),
+                Vec3::X,
+                unlit_material(),
+            );
+            let back = render_with(
+                &model,
+                mode,
+                (96, 96),
+                Vec3::new(0.0, 0.0, -3.0),
+                Vec3::X,
+                unlit_material(),
+            );
+            let (front, back) = (brightness_offset(&front), brightness_offset(&back));
+            assert!(front.x > 3.0, "{mode:?} from +z: lit side at {front:?}");
+            assert!(back.x < -3.0, "{mode:?} from -z: lit side at {back:?}");
+        }
+    }
+
+    #[test]
+    fn shadow_map_does_not_darken_a_convex_surface_facing_the_light() {
+        let model = sphere_model(32, 64, true);
+        let camera = Vec3::new(0.0, 0.0, 3.0);
+        let light = Vec3::new(1.0, 1.0, 1.0);
+        let material = Material {
+            ambient: 0.1,
+            ..Material::default()
+        };
+        let lit = render_with(
+            &model,
+            RenderMode::Gouraud,
+            (128, 128),
+            camera,
+            light,
+            material,
+        );
+        let shadowed = render_with(
+            &model,
+            RenderMode::Shadow,
+            (128, 128),
+            camera,
+            light,
+            material,
+        );
+        let (mut considered, mut darkened) = (0, 0);
+        for (a, b) in lit.pixels().zip(shadowed.pixels()) {
+            // Skip the background and the terminator band, where n.l < 0.2.
+            if *a == DEFAULT_BACKGROUND || luminance(a) < 0.3 * 220.0 {
+                continue;
+            }
+            considered += 1;
+            if luminance(b) + 2.0 < luminance(a) {
+                darkened += 1;
+            }
+        }
+        assert!(considered > 1000, "only {considered} lit pixels");
+        assert!(
+            darkened * 100 <= considered * 2,
+            "{darkened} of {considered} lit pixels are in shadow"
+        );
+    }
+
+    #[test]
+    fn an_occluder_casts_its_shadow_away_from_the_light() {
+        let mut model = empty_model();
+        let ground = [
+            Vec3::new(-3.0, 0.0, -3.0),
+            Vec3::new(-3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, 3.0),
+            Vec3::new(3.0, 0.0, -3.0),
+        ];
+        let occluder = [
+            Vec3::new(-0.5, 1.0, -0.5),
+            Vec3::new(-0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, 0.5),
+            Vec3::new(0.5, 1.0, -0.5),
+        ];
+        push_quad(&mut model, ground, Some(Vec3::Y), None);
+        push_quad(&mut model, occluder, Some(Vec3::Y), None);
+        let camera = Vec3::new(0.0, 2.5, 2.5);
+        let light = Vec3::new(1.0, 1.0, 0.0);
+        let material = Material {
+            ambient: 0.2,
+            ..Material::default()
+        };
+        let size = (128, 128);
+        let lit = render_with(&model, RenderMode::Gouraud, size, camera, light, material);
+        let shadowed = render_with(&model, RenderMode::Shadow, size, camera, light, material);
+        let (mut count, mut sum_x) = (0, 0.0);
+        for ((x, _, a), b) in lit.enumerate_pixels().zip(shadowed.pixels()) {
+            if *a != DEFAULT_BACKGROUND && luminance(b) + 10.0 < luminance(a) {
+                count += 1;
+                sum_x += x as f32 + 0.5;
+            }
+        }
+        assert!(count > 50, "only {count} shadowed pixels");
+        let centroid_x = sum_x / count as f32 - size.0 as f32 / 2.0;
+        assert!(
+            centroid_x < -5.0,
+            "shadow centroid is {centroid_x} px from the centre; the light is on the +x side"
+        );
+    }
+
+    #[test]
+    fn unlit_surfaces_are_drawn_and_hide_what_is_behind_them() {
+        let mut model = empty_model();
+        // Back quad faces the camera and the light.
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-1.0, -1.0, -0.5),
+                Vec3::new(1.0, -1.0, -0.5),
+                Vec3::new(1.0, 1.0, -0.5),
+                Vec3::new(-1.0, 1.0, -0.5),
+            ],
+            Some(Vec3::Z),
+            None,
+        );
+        // Front quad faces away from the camera and the light.
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-1.0, -1.0, 0.5),
+                Vec3::new(-1.0, 1.0, 0.5),
+                Vec3::new(1.0, 1.0, 0.5),
+                Vec3::new(1.0, -1.0, 0.5),
+            ],
+            Some(-Vec3::Z),
+            None,
+        );
+        for mode in [
+            RenderMode::Flat,
+            RenderMode::Gouraud,
+            RenderMode::Texture,
+            RenderMode::NormalMap,
+            RenderMode::Shadow,
+        ] {
+            let image = render_with(
+                &model,
+                mode,
+                (64, 64),
+                Vec3::new(0.0, 0.0, 3.0),
+                Vec3::Z,
+                unlit_material(),
+            );
+            let centre = image.get_pixel(32, 32);
+            assert!(
+                luminance(centre) < 10.0,
+                "{mode:?}: centre pixel {centre:?} shows the lit quad behind the unlit one"
+            );
+        }
+    }
+
+    #[test]
+    fn non_square_output_keeps_square_pixels() {
+        let model = sphere_model(24, 48, true);
+        for size in [(128, 64), (64, 128)] {
+            let image = render_with(
+                &model,
+                RenderMode::Flat,
+                size,
+                Vec3::new(0.0, 0.0, 3.0),
+                Vec3::Z,
+                Material::default(),
+            );
+            let (w, h) = foreground_bounds(&image);
+            assert!(
+                w.abs_diff(h) <= 2,
+                "sphere drawn {w}x{h} px in a {}x{} image",
+                size.0,
+                size.1
+            );
+        }
+    }
+
+    #[test]
+    fn clipping_does_not_change_the_attributes_of_surviving_pixels() {
+        let mut model = empty_model();
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ],
+            Some(Vec3::Z),
+            None,
+        );
+        let ramp = ImageBuffer::from_fn(32, 32, |x, y| Rgb([(x * 8) as u8, (y * 8) as u8, 128]));
+        let render = |near_plane: f32, far_plane: f32| {
+            render_model(
+                &model,
+                &RenderOptions {
+                    width: 128,
+                    height: 128,
+                    mode: RenderMode::Texture,
+                    camera_eye: Some(Vec3::new(2.6, 0.0, 1.5)),
+                    light_dir: Vec3::Z,
+                    texture: Some(ramp.clone()),
+                    texture_sampler: TextureSampler {
+                        wrap: TextureWrap::Clamp,
+                        filter: TextureFilter::Nearest,
+                    },
+                    material: Material {
+                        base_color: Rgb([255, 255, 255]),
+                        ambient: 1.0,
+                        diffuse: 0.0,
+                        ..Material::default()
+                    },
+                    near_plane,
+                    far_plane,
+                    ..RenderOptions::default()
+                },
+            )
+            .image
+        };
+        let reference = render(0.01, 1000.0);
+        for (name, clipped) in [("far", render(0.01, 3.0)), ("near", render(2.6, 1000.0))] {
+            let (mut shared, mut changed) = (0, 0);
+            for (a, b) in reference.pixels().zip(clipped.pixels()) {
+                if *a == DEFAULT_BACKGROUND || *b == DEFAULT_BACKGROUND {
+                    continue;
+                }
+                shared += 1;
+                if (0..3).any(|c| a[c].abs_diff(b[c]) > 8) {
+                    changed += 1;
+                }
+            }
+            assert!(shared > 500, "{name} plane: only {shared} shared pixels");
+            assert!(
+                changed * 100 <= shared,
+                "{name} plane: clipping changed {changed} of {shared} surviving pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn specular_and_shininess_change_the_image() {
+        let model = sphere_model(24, 48, true);
+        let camera = Vec3::new(0.0, 0.0, 3.0);
+        let matte = Material {
+            ambient: 0.1,
+            ..Material::default()
+        };
+        let glossy = Material {
+            specular: 0.8,
+            shininess: 32.0,
+            ..matte
+        };
+        for mode in [
+            RenderMode::Flat,
+            RenderMode::Gouraud,
+            RenderMode::Texture,
+            RenderMode::NormalMap,
+            RenderMode::Shadow,
+        ] {
+            let a = render_with(&model, mode, (64, 64), camera, Vec3::Z, matte);
+            let b = render_with(&model, mode, (64, 64), camera, Vec3::Z, glossy);
+            let (a, b) = (
+                luminance(a.get_pixel(32, 32)),
+                luminance(b.get_pixel(32, 32)),
+            );
+            assert!(
+                b > a + 20.0,
+                "{mode:?}: centre {a} without specular, {b} with"
+            );
+        }
+    }
+
+    #[test]
+    fn gouraud_is_smooth_on_models_loaded_without_normals() {
+        let model = reload_without_normals(&sphere_model(16, 32, false));
+        let camera = Vec3::new(0.0, 0.0, 3.0);
+        let light = Vec3::new(1.0, 1.0, 1.0);
+        let material = Material::default();
+        let flat = render_with(&model, RenderMode::Flat, (96, 96), camera, light, material);
+        let smooth = render_with(
+            &model,
+            RenderMode::Gouraud,
+            (96, 96),
+            camera,
+            light,
+            material,
+        );
+        let distinct = |image: &RgbImage| {
+            image
+                .pixels()
+                .map(|p| (p[0], p[1], p[2]))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        assert!(
+            distinct(&smooth) > 2 * distinct(&flat),
+            "gouraud has {} colours, flat {}",
+            distinct(&smooth),
+            distinct(&flat)
+        );
+    }
+
+    #[test]
+    fn generated_normals_weld_duplicated_seam_vertices() {
+        // A shallow roof: two faces 40 degrees apart meeting along x = 0, each
+        // with its own copy of the shared edge; one copy spells zero as -0.0,
+        // as resources/teapot.obj does.
+        let model = Model::load(temp_obj(
+            "\
+v 0 0 1
+v 0 1 1
+v -1 0 0.64
+v -0.0 0 1
+v -0.0 1 1
+v 1 0 0.64
+f 1 2 3
+f 4 6 5
+",
+        ))
+        .unwrap();
+        let shared_a = model.vertex_normal(0, 0);
+        let shared_b = model.vertex_normal(1, 0);
+        assert!(
+            (shared_a - shared_b).length() < 1e-6,
+            "seam normals differ: {shared_a:?} vs {shared_b:?}"
+        );
+        // The welded normal is the average of the two faces' normals.
+        assert!((shared_a - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-6);
+    }
+
+    #[test]
+    fn generated_normals_do_not_depend_on_model_scale() {
+        let teapot = teapot();
+        let scaled = |factor: f32| {
+            let mut model = teapot.clone();
+            for v in &mut model.vertices {
+                *v *= factor;
+            }
+            reload_without_normals(&model)
+        };
+        let camera = DEFAULT_CAMERA_EYE;
+        let light = default_light_dir();
+        let render = |model: &Model| {
+            render_with(
+                model,
+                RenderMode::Gouraud,
+                (96, 96),
+                camera,
+                light,
+                Material::default(),
+            )
+        };
+        let (reference, small) = (render(&scaled(1.0)), render(&scaled(0.01)));
+        let differing = reference
+            .pixels()
+            .zip(small.pixels())
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 2))
+            .count();
+        assert!(
+            differing <= 23,
+            "{differing} pixels differ between the teapot at scale 1 and at scale 0.01"
+        );
+    }
+
+    #[test]
+    fn generated_normals_keep_hard_edges_and_honour_smoothing_groups() {
+        let cube = |smoothing: &str| {
+            Model::load(temp_obj(&format!(
+                "\
+v -1 -1 -1
+v 1 -1 -1
+v 1 1 -1
+v -1 1 -1
+v -1 -1 1
+v 1 -1 1
+v 1 1 1
+v -1 1 1
+{smoothing}
+f 5 6 7 8
+f 2 1 4 3
+f 6 2 3 7
+f 1 5 8 4
+f 8 7 3 4
+f 1 2 6 5
+"
+            )))
+            .unwrap()
+        };
+        let assert_flat = |model: &Model, label: &str| {
+            for face_idx in 0..model.faces.len() {
+                for vert_idx in 0..3 {
+                    let n = model.vertex_normal(face_idx, vert_idx);
+                    assert!(
+                        (n - model.face_normal(face_idx)).length() < 1e-5,
+                        "{label}: face {face_idx} corner {vert_idx} has normal {n:?}"
+                    );
+                }
+            }
+        };
+        // No smoothing groups: the cube's 90 degree edges exceed the crease angle.
+        assert_flat(&cube(""), "no groups");
+        // `s off` asks for flat faces explicitly.
+        assert_flat(&cube("s off"), "s off");
+        // `s 1` smooths everything in group 1; angle weighting makes every
+        // corner normal the exact diagonal, however the quads are split.
+        let smooth = cube("s 1");
+        for face_idx in 0..smooth.faces.len() {
+            for vert_idx in 0..3 {
+                let p = smooth.vertices[smooth.faces[face_idx][vert_idx].v];
+                let n = smooth.vertex_normal(face_idx, vert_idx);
                 assert!(
-                    delta <= tolerance,
-                    "pixel {idx} channel {channel} differs by {delta}; actual={actual:?} expected={expected:?}"
+                    (n - p.normalize()).length() < 1e-5,
+                    "s 1: corner {p:?} has normal {n:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn ssao_does_not_darken_the_near_side_of_a_depth_step() {
+        // Left half far (z = 0), right half near (z = 50): the near surface is
+        // the occluder and must stay open; the far side beside it is occluded.
+        let (w, h) = (40u32, 21u32);
+        let zbuffer = (0..h)
+            .flat_map(|_| (0..w).map(|x| if x < 20 { 0.0 } else { 50.0 }))
+            .collect::<Vec<f32>>();
+        let ao = compute_ssao(&zbuffer, w, h, 5, 8);
+        let at = |x: u32| ao[(x + 10 * w) as usize];
+        assert!(at(20) > 0.99, "near edge darkened to {}", at(20));
+        assert!(
+            at(19) < 0.8,
+            "far side next to the step not occluded: {}",
+            at(19)
+        );
+    }
+
+    #[test]
+    fn shadow_pass_ignores_the_main_pass_scissor_and_depth_write_state() {
+        let model = sphere_model(16, 32, true);
+        let shadow_map = |render_state: RenderState| {
+            render_model(
+                &model,
+                &RenderOptions {
+                    width: 64,
+                    height: 64,
+                    mode: RenderMode::Shadow,
+                    debug_outputs: true,
+                    render_state,
+                    ..RenderOptions::default()
+                },
+            )
+            .debug
+            .shadow
+            .unwrap()
+        };
+        let reference = shadow_map(RenderState::default());
+        for (name, state) in [
+            (
+                "depth write off",
+                RenderState {
+                    depth: DepthState {
+                        test_enabled: true,
+                        write_enabled: false,
+                    },
+                    ..RenderState::default()
+                },
+            ),
+            (
+                "scissor",
+                RenderState {
+                    scissor: Some(ScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: 8,
+                        height: 8,
+                    }),
+                    ..RenderState::default()
+                },
+            ),
+            (
+                "cull front",
+                RenderState {
+                    cull_mode: CullMode::Front,
+                    ..RenderState::default()
+                },
+            ),
+        ] {
+            assert!(
+                shadow_map(state) == reference,
+                "{name} changed the shadow map"
+            );
+        }
+    }
+
+    #[test]
+    fn usemtl_assigns_a_material_to_each_face() {
+        let mut model = empty_model();
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-2.0, -1.0, 0.0),
+                Vec3::new(-0.1, -1.0, 0.0),
+                Vec3::new(-0.1, 1.0, 0.0),
+                Vec3::new(-2.0, 1.0, 0.0),
+            ],
+            Some(Vec3::Z),
+            Some(0),
+        );
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(0.1, -1.0, 0.0),
+                Vec3::new(2.0, -1.0, 0.0),
+                Vec3::new(2.0, 1.0, 0.0),
+                Vec3::new(0.1, 1.0, 0.0),
+            ],
+            Some(Vec3::Z),
+            Some(1),
+        );
+        let lit = |base_color| Material {
+            base_color,
+            ambient: 1.0,
+            diffuse: 0.0,
+            ..Material::default()
+        };
+        let red = Rgb([250, 0, 0]);
+        let green = Rgb([0, 250, 0]);
+        for mode in [
+            RenderMode::Flat,
+            RenderMode::Gouraud,
+            RenderMode::Texture,
+            RenderMode::NormalMap,
+            RenderMode::Shadow,
+        ] {
+            let image = render_model(
+                &model,
+                &RenderOptions {
+                    width: 64,
+                    height: 64,
+                    mode,
+                    camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
+                    light_dir: Vec3::Z,
+                    face_materials: vec![lit(red), lit(green)],
+                    ..RenderOptions::default()
+                },
+            )
+            .image;
+            // Texture mode tints the built-in checker by each face's base
+            // colour, so match on hue, not on an exact value.
+            let reds = image
+                .pixels()
+                .filter(|p| p[0] > 40 && p[1] == 0 && p[2] == 0)
+                .count();
+            let greens = image
+                .pixels()
+                .filter(|p| p[1] > 40 && p[0] == 0 && p[2] == 0)
+                .count();
+            assert!(
+                reds > 200 && greens > 200,
+                "{mode:?}: {reds} red and {greens} green pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn ssao_leaves_tilted_planes_open_and_darkens_creases() {
+        let (w, h) = (32u32, 32u32);
+        let depth = |f: &dyn Fn(f32, f32) -> f32| {
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x as f32, y as f32)))
+                .map(|(x, y)| f(x, y))
+                .collect::<Vec<_>>()
+        };
+        let centre = (16 + 16 * w) as usize;
+        // A steeply tilted plane is open: nothing rises above it.
+        let tilted = depth(&|x, y| 0.8 * x + 0.3 * y);
+        let ao = compute_ssao(&tilted, w, h, 5, 8);
+        assert!(ao[centre] > 0.99, "tilted plane occluded: {}", ao[centre]);
+        // A V-shaped valley along x = 16: both walls rise toward the viewer
+        // (larger z is nearer), so the bottom of the crease is occluded.
+        let valley = depth(&|x, _| 0.8 * (x - 16.0).abs());
+        let ao = compute_ssao(&valley, w, h, 5, 8);
+        assert!(ao[centre] < 0.8, "crease not occluded: {}", ao[centre]);
+    }
+
+    #[test]
+    fn texture_sampling_uses_texel_centres() {
+        let tex = ImageBuffer::from_fn(4, 1, |x, _| Rgb([(x * 60) as u8, 0, 0]));
+        let sample = |u: f32, wrap: TextureWrap, filter: TextureFilter| {
+            sample_texture(&tex, Vec2::new(u, 0.5), TextureSampler { wrap, filter })[0]
+        };
+        // u in [0, 0.25) is the first texel.
+        assert_eq!(sample(0.2, TextureWrap::Clamp, TextureFilter::Nearest), 0);
+        assert_eq!(sample(0.3, TextureWrap::Clamp, TextureFilter::Nearest), 60);
+        assert_eq!(
+            sample(0.99, TextureWrap::Clamp, TextureFilter::Nearest),
+            180
+        );
+        // A texel centre returns that texel exactly.
+        assert_eq!(sample(0.375, TextureWrap::Clamp, TextureFilter::Linear), 60);
+        // Clamp holds the edge texel; repeat blends across the seam.
+        assert_eq!(sample(0.0, TextureWrap::Clamp, TextureFilter::Linear), 0);
+        assert_eq!(sample(0.0, TextureWrap::Repeat, TextureFilter::Linear), 90);
+    }
+
+    #[test]
+    fn mipmap_filter_uses_coarser_levels_when_the_texture_is_minified() {
+        let mut model = empty_model();
+        push_quad(
+            &mut model,
+            [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ],
+            Some(Vec3::Z),
+            None,
+        );
+        let fine = ImageBuffer::from_fn(64, 64, |x, y| {
+            if (x + y) % 2 == 0 {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([0, 0, 0])
+            }
+        });
+        let render = |filter: TextureFilter| {
+            render_model(
+                &model,
+                &RenderOptions {
+                    width: 24,
+                    height: 24,
+                    mode: RenderMode::Texture,
+                    camera_eye: Some(Vec3::new(0.0, 0.0, 3.0)),
+                    light_dir: Vec3::Z,
+                    texture: Some(fine.clone()),
+                    texture_mipmaps: build_mipmaps(&fine),
+                    texture_sampler: TextureSampler {
+                        wrap: TextureWrap::Repeat,
+                        filter,
+                    },
+                    material: Material {
+                        base_color: Rgb([255, 255, 255]),
+                        ambient: 1.0,
+                        diffuse: 0.0,
+                        ..Material::default()
+                    },
+                    ..RenderOptions::default()
+                },
+            )
+            .image
+        };
+        let spread = |image: &RgbImage| {
+            let values = image
+                .pixels()
+                .filter(|p| **p != DEFAULT_BACKGROUND)
+                .map(|p| p[0] as i32)
+                .collect::<Vec<_>>();
+            values.iter().max().unwrap() - values.iter().min().unwrap()
+        };
+        let (nearest, mipmap) = (
+            render(TextureFilter::Nearest),
+            render(TextureFilter::Mipmap),
+        );
+        assert!(
+            spread(&nearest) > 200,
+            "nearest spread {}",
+            spread(&nearest)
+        );
+        assert!(spread(&mipmap) < 60, "mipmap spread {}", spread(&mipmap));
     }
 }

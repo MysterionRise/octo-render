@@ -7,10 +7,10 @@ The goal of profiling `octo-render` is to make the performance story defensible:
 The reproducible baseline is Criterion:
 
 ```bash
-cargo bench
+cargo bench --target aarch64-apple-darwin   # on Apple silicon; omit --target elsewhere
 ```
 
-Detailed benchmark numbers live in [benchmarks.md](benchmarks.md). The benchmark suite covers:
+Detailed benchmark numbers, and why the target flag matters on a Mac with an x86_64 toolchain, are in [benchmarks.md](benchmarks.md). The benchmark suite covers:
 
 - line drawing
 - z-buffered triangle rasterization
@@ -23,21 +23,23 @@ Detailed benchmark numbers live in [benchmarks.md](benchmarks.md). The benchmark
 
 ## Hotspots
 
-The current hotspots are the expected software rasterizer hotspots:
+No profile is committed, so this list is the expected cost structure of the code, not a measured call tree. Record a profile with the workflow below before acting on it.
 
+- per-triangle setup: three vertex transforms per face and clipping, which allocates small vectors for every face; at small output sizes this dominates
 - triangle bounding-box scans
 - edge/barycentric coverage tests for every candidate pixel
 - perspective-correct varying interpolation
 - z-buffer reads/writes
 - texture sampling, especially bilinear and mipmap paths
-- shadow-map lookups, especially PCF
-- SSAO post-processing when enabled
+- shadow-map lookups
+- the ambient-occlusion pass, which reads 120 depth samples per covered pixel
 
-The first measured optimization in this pass targeted the per-pixel coverage loop. The initial top-left implementation computed edge inclusion and then recomputed barycentrics separately. Reusing one precomputed edge-function coverage object improved the z-buffered triangle benchmark from `1.6019 ms` to `1.1791 ms` and improved the 1024x1024 flat render from `8.8056 ms` to `7.9883 ms`.
+The first optimization targeted the per-pixel coverage loop. The initial top-left implementation computed edge inclusion and then recomputed barycentrics separately; reusing one precomputed edge-function coverage object made the z-buffered triangle benchmark about 26% faster in July 2026. The code before that change was never committed separately, so the comparison cannot be re-run from history.
 
 The code to inspect first is:
 
-- `triangle_shader_perspective_with_state` for coverage, depth, perspective interpolation, and fragment dispatch
+- `triangle_shader_perspective_with_render_state` for coverage, depth, perspective interpolation and fragment dispatch
+- `clipped_primitives_for_face` for per-triangle clipping cost
 - `sample_texture_with_mipmaps` for sampler cost
 - `blend_fragment` for color write state
 - `render_shadow_map` and `ShadowShader` for shadow pass cost
@@ -75,15 +77,12 @@ No profiler artifact is committed because `.trace` and flamegraph output are mac
 
 ## Interpretation
 
-The benchmarks show the same shape a software renderer should show:
+What the benchmarks in [benchmarks.md](benchmarks.md) show:
 
-- resolution increases cost because more pixels are visited
-- bilinear and mipmap sampling cost more than nearest sampling
-- PCF costs more than a single shadow-map compare
-- clipping adds geometry work but is small compared with covered-pixel work for normal scenes
-- top-left raster correctness costs more than the older looser coverage path, so the published numbers now favor correctness over peak speed
-
-That is useful CTO-facing evidence because the implementation is not a black box. The performance story matches the architecture.
+- Cost grows with resolution, but far less than pixel count at small sizes, where per-triangle work dominates.
+- Bilinear and mipmap sampling cost more than nearest sampling.
+- PCF and single-tap shadow lookups measure within run-to-run noise of each other on the teapot, so shadow cost is dominated by the extra depth pass, not by the filter.
+- Clipping adds a small amount of geometry work.
 
 ## Measured Improvement Path
 

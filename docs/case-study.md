@@ -2,66 +2,70 @@
 
 ## Problem
 
-The goal of `octo-render` is to demonstrate graphics fundamentals by implementing the core shape of an OpenGL-style raster pipeline directly on the CPU in Rust. The portfolio value is not that this replaces OpenGL. The value is that the project makes normally hidden GPU pipeline stages explicit, testable, measurable, and explainable.
+`octo-render` implements the core stages of an OpenGL-style raster pipeline directly on the CPU in Rust. It does not replace OpenGL. Its value is that stages a GPU normally hides become explicit, testable, measurable and explainable.
 
-The CPU renderer is the primary proof. The `wgpu` viewer is a separate interactive comparison layer.
+The CPU renderer is the primary artefact. The `wgpu` viewer is a separate interactive comparison layer.
 
 ## Implemented Pipeline
 
-The renderer loads OBJ meshes and MTL materials, normalizes model bounds, applies model/view/projection transforms, clips triangles against the view frustum, maps to the viewport, rasterizes triangles with a top-left barycentric rule, applies render state, runs fragment-style shading, writes a z-buffer, and optionally runs shadow mapping and SSAO/debug passes.
+The renderer loads OBJ meshes and MTL materials, generates smooth normals where the file has none, normalizes model bounds, applies model, view and projection transforms, clips triangles against the view frustum, maps them to the viewport, rasterizes them with a top-left barycentric rule, applies render state, runs fragment shaders, writes a z-buffer, and optionally runs a shadow-map pass, an ambient-occlusion pass and debug outputs.
 
-The current renderer supports:
+It supports:
 
-- wireframe, flat, Gouraud, texture, normal-map, normal-debug, shadow, and SSAO modes
-- OBJ positions, UVs, normals, polygon triangulation, negative indices, `mtllib`, and `usemtl`
-- MTL material values, diffuse texture maps, normal-map keys, and CLI overrides
-- perspective-correct interpolation for shader varyings
-- six-plane clipped-triangle emission that preserves original-face barycentrics
-- deterministic top-left triangle fill behavior
-- culling, front-face winding, depth test/write, fill mode, scissor, clear state, color-write state, and blending
-- repeat/clamp wrapping and nearest/linear/mipmap filtering
-- material controls for base color, ambient, diffuse, specular, shininess, and alpha
-- configurable shadow-map size, bias, and none/PCF filtering
+- wireframe, flat, Gouraud, texture, normal-map, normal-debug, shadow and SSAO modes
+- Blinn-Phong lighting with ambient, diffuse and specular coefficients, evaluated in view space against a world-fixed directional light
+- OBJ positions, UVs, normals, polygon triangulation, negative indices, `mtllib`, and per-face `usemtl` materials
+- MTL material values, diffuse maps, normal-map keys and CLI overrides
+- perspective-correct interpolation, including on clipped triangles
+- culling, front-face winding, depth test and write, fill mode, scissor, clear state, colour writes and blending
+- repeat and clamp wrapping; nearest, bilinear and per-triangle mipmap filtering at texel centres
+- configurable shadow-map size, bias and none/PCF filtering, in a shadow pass isolated from the camera pass's render state
 
-## Hardest Technical Issues
+## December 2026 Audit And Corrections
 
-The most important correctness issue was clipping. A simple reject-only near-plane guard avoids crashes but is not a real raster pipeline. The current implementation clips triangles against the frustum and carries each clipped vertex's original barycentric coordinates. The rasterizer computes barycentrics in the emitted clipped triangle, remaps them back to the source triangle, then applies perspective-correct interpolation before fragment shading.
+A nine-agent audit in December 2026 tested the renderer against its own documentation and found that several headline claims did not hold. Each defect below now has a regression test that failed before the fix and passes after it.
 
-That approach keeps the existing shader trait small while preserving UVs, normals, and world-space positions through clipping.
+| Defect | Effect | Fix |
+| --- | --- | --- |
+| Inverted geometric normals | Meshes without `vn` were lit from the wrong side; the shadow pass, placed on the correct side, shadowed 87-99% of lit pixels | Outward normals, `(v1 - v0) x (v2 - v0)`, for counter-clockwise faces |
+| Light in the wrong space | Normals were moved into view space but the light was not, so the lit side followed the camera | The light is rotated into view space once per frame |
+| Unlit fragments discarded | Surfaces facing away from the light, or black materials, drew nothing and wrote no depth, so the background showed through | Unlit surfaces draw at ambient level and write depth |
+| Non-square images stretched | A 16:9 render was stretched by 16/9 | Clip-space x and y are scaled for square pixels; clipping happens at the image edge, not an inset margin |
+| Clipped varyings wrong | Textures on clipped triangles were off by up to the whole texture width | Barycentrics are made perspective-correct within each clipped primitive, then mapped back to the source face |
+| Gouraud identical to flat | No bundled mesh has normals and none were generated | Angle-weighted generated normals with a 60 degree crease angle or the file's smoothing groups, welded across duplicated seam vertices |
+| Specular and shininess inert | No shader passed a specular term | Blinn-Phong specular in every lit mode |
+| `usemtl` ignored | Every face used the first material | Per-face materials, with CLI overrides applied to each |
+| Half-width edge texels | Texture lookups mapped u to `u*(w-1)` | Sampling at texel centres, seamless repeat |
+| AO darkened open slopes | The AO pass counted any deeper neighbour, so tilted surfaces lost up to 44% of their light | Neighbours are compared against the pixel's tangent plane |
+| Shadow pass used camera state | `--scissor` or `--depth-write off` changed or removed shadows | The shadow pass has its own render state |
+| Gallery images unreproducible or mislabelled | The Flat and Gouraud tiles were the same file; the Mipmap tile was bilinear; the Frustum Clip tile clipped nothing | Every image is regenerated by `scripts/render-gallery.sh`; the tiles now show what their labels say |
 
-The second important issue was raster determinism. The top-left fill rule means adjacent triangles share edges without double-filling or leaving cracks, which turns a vague "draw triangle" helper into a more defensible rasterizer.
+The wgpu viewer had two of the same class of defect. Its fallback normals were inverted, and its fog used a hard-coded near plane that turned the whole frame one colour. Both are fixed, and the fog now receives the real camera planes.
 
-The third important issue was evidence. The project now has deterministic golden-image tests, debug outputs, gallery renders, and Criterion benchmarks instead of relying on screenshots alone.
+The lesson worth keeping: tests that check that a render "produces some pixels" or "matches a golden" do not catch a renderer that is consistently wrong. The new tests assert physical expectations instead. The lit side faces the light. A convex surface does not shadow itself. A clipped and an unclipped render agree where both draw. A sphere stays round in a wide image.
 
 ## Correctness Strategy
 
-The test suite covers parser behavior, MTL loading, rasterization, top-left shared-edge behavior, depth state, culling, front-face winding, texture wrapping/filtering/mipmaps, blending, scissor/color-write state, frustum clipping, debug outputs, SSAO determinism, and golden-image output.
+- **Behavioural tests** assert what a correct image must satisfy: where the lit side is; which way a shadow falls; that unlit surfaces occlude; that pixels are square; that clipping leaves surviving pixels unchanged; that specular changes the image; that each face takes its own material; that texel centres sample exactly; that minified textures use coarser mip levels.
+- **Golden images** cover every render mode, at 24 to 64 pixels, with a per-pixel tolerance of 2 and an outlier allowance of 0.25% of pixels for cross-platform rounding at silhouettes. They are regenerated with `UPDATE_GOLDENS=1` and reviewed by eye before committing.
+- **Unit tests** cover parsing, line drawing, coverage, the top-left rule, depth state, culling, blending, sampling, clipping and AO.
 
-The renderer intentionally keeps several outputs deterministic so regressions are visible in tests:
+## Performance
 
-- fixed camera/light defaults
-- fixed model normalization
-- fixed software shadow-map and AO settings
-- tolerance-based golden image comparison
-
-## Performance Results
-
-Criterion benchmarks cover line drawing, z-buffered triangle rasterization, full-model render time, clipped vs unclipped rendering, texture filter variants, shadow filter variants, and resolution scaling.
-
-The README keeps only a short performance table. Detailed methodology and current numbers live in [benchmarks.md](benchmarks.md).
+The renderer is single-threaded scalar code. Detailed numbers and their environment are in [benchmarks.md](benchmarks.md). At small output sizes per-triangle work dominates; at large sizes, and with shadows or AO, per-pixel work does.
 
 ## Limitations
 
-The renderer is still intentionally smaller than OpenGL:
-
-- frustum clipping follows this renderer's projection convention rather than full OpenGL conformance
-- mipmap LOD is simplified and does not use shader derivatives
-- no stencil buffer, MSAA, cubemaps, instancing, or shader language
-- blending supports alpha/additive modes, not arbitrary blend equations
-- shadow mapping uses fixed bias and simple PCF
-- SSAO is deterministic and useful for pipeline demonstration, not physically based
-- CPU performance is educational and measurable, not production real-time
+- The projection keeps tinyrenderer's form: images are always framed on the model, perspective corresponds to twice the camera distance, and there is no field-of-view or orthographic camera.
+- Lighting and blending operate on 8-bit sRGB values with no linear-light workflow.
+- One diffuse texture and one normal map per render; per-face materials change colours and coefficients only.
+- Mipmap level is chosen per triangle, not per pixel.
+- No stencil buffer, MSAA, cubemaps, instancing or shader language.
+- Blending supports alpha and additive modes, not arbitrary blend equations.
+- Shadow mapping uses a fixed bias and 3x3 PCF; grazing-angle surfaces show some acne.
+- Ambient occlusion is a screen-space heuristic with a fixed pixel radius.
+- CPU performance is far from interactive for shadowed or AO frames at 1080p.
 
 ## Next Work
 
-The highest-value next steps are deeper profiling, one measured optimization pass, richer material assets, and a short recorded demo comparing CPU renders with the `wgpu` viewer.
+The renderer is complete as a graphics-fundamentals piece. Work beyond it belongs in the `wgpu` crates or in an engine, as the December 2026 audit recommended.

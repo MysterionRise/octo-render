@@ -3,7 +3,7 @@ use image::Rgb;
 use renderer::{
     build_mipmaps, render_model, BlendMode, CullMode, DepthState, FillMode, FrontFace, Material,
     Model, ObjMaterial, RenderMode, RenderOptions, RenderState, ScissorRect, ShadowFilter,
-    ShadowOptions, TextureFilter, TextureSampler, TextureWrap,
+    ShadowOptions, TextureFilter, TextureSampler, TextureWrap, DEFAULT_LIGHT_DIR,
 };
 use std::env;
 use std::fs;
@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
 use std::time::Instant;
+
+/// Largest accepted image or shadow-map side, in pixels.
+const MAX_DIMENSION: u32 = 16384;
 
 #[derive(Debug)]
 struct Cli {
@@ -61,7 +64,7 @@ impl Default for Cli {
             shader: RenderMode::Shadow,
             output: PathBuf::from("renders/teapot-shadow.png"),
             camera: None,
-            light: Vec3::new(1.0, 1.0, -1.0),
+            light: DEFAULT_LIGHT_DIR,
             debug_dir: None,
             cull_mode: CullMode::Off,
             front_face: FrontFace::Ccw,
@@ -97,7 +100,7 @@ fn run() -> Result<(), String> {
 
     let model = Model::load(&cli.model)?;
     let selected_material = select_material(&model, cli.material_name.as_deref())?;
-    let material = resolve_material(&cli, selected_material);
+    let (material, face_materials) = render_materials(&cli, &model, selected_material);
     let texture_path = cli
         .texture
         .clone()
@@ -157,6 +160,7 @@ fn run() -> Result<(), String> {
             filter: cli.texture_filter,
         },
         material,
+        face_materials,
         shadow: cli.shadow,
         near_plane: 0.01,
         far_plane: 1000.0,
@@ -236,6 +240,28 @@ fn select_material<'a>(
     }
 
     Ok(model.materials.first())
+}
+
+/// The material for faces without a usable `usemtl`, and the per-face
+/// palette. With `--material`, every face uses that one material. Without
+/// it, each face uses the material its `usemtl` named, and faces with no
+/// `usemtl` (or an unknown name) use the default material. CLI overrides
+/// apply to all of them.
+fn render_materials(
+    cli: &Cli,
+    model: &Model,
+    selected: Option<&ObjMaterial>,
+) -> (Material, Vec<Material>) {
+    if cli.material_name.is_some() {
+        (resolve_material(cli, selected), Vec::new())
+    } else {
+        let palette = model
+            .materials
+            .iter()
+            .map(|obj_material| resolve_material(cli, Some(obj_material)))
+            .collect();
+        (resolve_material(cli, None), palette)
+    }
 }
 
 fn resolve_material(cli: &Cli, selected: Option<&ObjMaterial>) -> Material {
@@ -370,6 +396,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     if cli.width == 0 || cli.height == 0 {
         return Err("--width and --height must be greater than zero".to_string());
     }
+    if cli.width > MAX_DIMENSION || cli.height > MAX_DIMENSION || cli.shadow.size > MAX_DIMENSION {
+        return Err(format!(
+            "--width, --height and --shadow-size must be at most {MAX_DIMENSION}"
+        ));
+    }
     if cli.light.length_squared() < 1e-6 {
         return Err("--light must not be the zero vector".to_string());
     }
@@ -497,12 +528,13 @@ Usage:
 
 Options:
   --model <path>       OBJ model to render [default: resources/teapot.obj]
-  --width <px>         Output width [default: 1024]
-  --height <px>        Output height [default: 1024]
+  --width <px>         Output width, at most 16384 [default: 1024]
+  --height <px>        Output height, at most 16384 [default: 1024]
   --shader <mode>      One of: {}
   --output <path>      Output image path [default: renders/teapot-shadow.png]
-  --camera <x,y,z>     Camera eye in normalized scene space [default: 0,0.25,3]
-  --light <x,y,z>      Directional light vector [default: 1,1,-1]
+  --camera <x,y,z>     Camera position; it looks at the origin, where the model is
+                       centred and scaled to radius 2 [default: 0,0.25,3]
+  --light <x,y,z>      Direction from the scene toward the light [default: 1,1,1]
   --debug-dir <path>   Write depth, shadow-map, normals, and AO debug PNGs
   --cull <mode>        Face culling: off, front, back [default: off]
   --front-face <mode>  Front-face winding: ccw, cw [default: ccw]
@@ -518,15 +550,16 @@ Options:
   --normal-map <path>  Normal-map image used by --shader normal-map
   --texture-wrap <mode> Texture wrap: repeat, clamp [default: repeat]
   --texture-filter <mode> Texture filter: nearest, linear, mipmap [default: nearest]
-  --material <name>    OBJ/MTL material to use when the model has materials
+  --material <name>    Draw every face with this MTL material; without it each face
+                       uses the material its usemtl line selected
   --base-color <r,g,b> Material base color [default: 220,220,220]
-  --ambient <value>    Ambient material factor [default: 0]
+  --ambient <value>    Ambient material factor [default: 0.1]
   --diffuse <value>    Diffuse material factor [default: 1]
-  --specular <value>   Specular material factor [default: 0]
-  --shininess <value>  Specular exponent control [default: 32]
+  --specular <value>   Blinn-Phong specular strength [default: 0]
+  --shininess <value>  Blinn-Phong specular exponent [default: 32]
   --alpha <value>      Material alpha for blend modes [default: 1]
-  --shadow-size <px>   Square shadow-map size [default: output dimensions]
-  --shadow-bias <z>    Shadow-map depth bias [default: 4]
+  --shadow-size <px>   Square shadow-map size, at most 16384 [default: output dimensions]
+  --shadow-bias <z>    Shadow-map depth bias, in light-space screen-depth units [default: 4]
   --shadow-filter <mode> Shadow filter: none, pcf [default: none]
   --help               Show this help
 ",
@@ -537,6 +570,49 @@ Options:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::FaceVertex;
+
+    #[test]
+    fn faces_without_usemtl_use_the_default_material() {
+        let painted = Material {
+            base_color: Rgb([200, 40, 40]),
+            ..Material::default()
+        };
+        let fv = |v| FaceVertex {
+            v,
+            vt: None,
+            vn: None,
+        };
+        let model = Model {
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            texcoords: Vec::new(),
+            normals: Vec::new(),
+            faces: vec![[fv(0), fv(1), fv(2)], [fv(0), fv(2), fv(1)]],
+            materials: vec![ObjMaterial {
+                name: "painted".to_string(),
+                material: painted,
+                diffuse_map: None,
+                normal_map: None,
+            }],
+            face_materials: vec![Some(0), None],
+        };
+
+        let cli = parse_args(["--ambient", "0.3"].into_iter().map(String::from)).unwrap();
+        let selected = select_material(&model, None).unwrap();
+        let (fallback, palette) = render_materials(&cli, &model, selected);
+        assert_eq!(fallback.base_color, Material::default().base_color);
+        assert_eq!(palette.len(), 1);
+        assert_eq!(palette[0].base_color, painted.base_color);
+        // CLI overrides reach both the fallback and every palette entry.
+        assert_eq!(fallback.ambient, 0.3);
+        assert_eq!(palette[0].ambient, 0.3);
+
+        let cli = parse_args(["--material", "painted"].into_iter().map(String::from)).unwrap();
+        let selected = select_material(&model, Some("painted")).unwrap();
+        let (only, palette) = render_materials(&cli, &model, selected);
+        assert_eq!(only.base_color, painted.base_color);
+        assert!(palette.is_empty());
+    }
 
     #[test]
     fn cli_parses_render_state_flags() {
