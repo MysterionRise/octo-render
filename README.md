@@ -294,6 +294,10 @@ The workspace has two layers:
 
 The CPU renderer is the OpenGL-style reimplementation. The GPU viewer is intentionally separate because it delegates rasterization to `wgpu`/Metal/Vulkan/DX backends.
 
+## Painted-Room Kit
+
+[`tools/painted-room/`](tools/painted-room/README.md) prepares the go/no-go test for a painted-background renderer. It exports reference passes from a Blender blockout of one room: colour, depth, normals, sun shadow, object IDs and guide lines. It also includes a brief for the painter, and checks whether a finished painting still lines up with the geometry.
+
 ## Known Limitations
 
 - Frustum clipping is implemented for this renderer's projection path, but it is not a full OpenGL conformance clipper.
