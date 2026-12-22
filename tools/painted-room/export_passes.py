@@ -5,7 +5,7 @@ over the colour pass, and check that the painting still lines up with the
 geometry. A renderer can then composite 3D characters into the painting with
 the depth pass, relight them to match it, and drop their shadows onto it.
 
-Run it with Blender (tested with 5.0; written for 4.2 or newer):
+Run it with Blender (tested with 5.3.1; written for 4.2 or newer):
 
     blender --background room.blend --python tools/painted-room/export_passes.py -- --out room-passes
     blender --background --python tools/painted-room/export_passes.py -- --demo-room --out room-passes
@@ -222,6 +222,35 @@ def add_cylinder(scene, name, centre, radius, height, mat, segments=32):
     return add_mesh(scene, name, vertices, faces, mat)
 
 
+def add_wall_with_doorway(scene, name, x_range, y_range, height, door_x, door_height, mat):
+    """A wall along X with a doorway cut through it, as one closed mesh.
+
+    Boxes butted together would look the same, but each one would get its own
+    outline: guide lines, and pixels the overlay check scores, where the wall
+    has no visible edge. Quads on a shared grid keep the mesh closed and safe
+    for OBJ loaders that split polygons into fans.
+    """
+    xs = (x_range[0], *door_x, x_range[1])
+    zs = (0.0, door_height, height)
+    vertices = [(x, y, z) for y in y_range for z in zs for x in xs]
+
+    def v(i, j, back):
+        return back * len(xs) * len(zs) + j * len(xs) + i
+
+    cells = {(i, j) for i in range(3) for j in range(2)} - {(1, 0)}
+    faces = []
+    for i, j in sorted(cells):
+        corners = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
+        faces.append(tuple(v(*c, 0) for c in corners))
+        faces.append(tuple(v(*c, 1) for c in reversed(corners)))
+        # Close every side of the cell that has no neighbour.
+        for k, neighbour in enumerate(((i, j - 1), (i + 1, j), (i, j + 1), (i - 1, j))):
+            if neighbour not in cells:
+                a, b = corners[k], corners[(k + 1) % 4]
+                faces.append((v(*b, 0), v(*a, 0), v(*a, 1), v(*b, 1)))
+    return add_mesh(scene, name, vertices, faces, mat)
+
+
 def look_at(obj, target):
     direction = Vector(target) - obj.location
     obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
@@ -238,9 +267,7 @@ def build_demo_room(scene):
 
     add_box(scene, "Floor", (0, 0, -0.05), (8, 8, 0.1), floor)
     # North wall (y = 4) with a 1.2 m doorway, 2.2 m high, between x = 0.5 and 1.7.
-    add_box(scene, "WallNorthLeft", (-1.75, 4.1, 1.5), (4.5, 0.2, 3), wall)
-    add_box(scene, "WallNorthRight", (2.85, 4.1, 1.5), (2.3, 0.2, 3), wall)
-    add_box(scene, "Lintel", (1.1, 4.1, 2.6), (1.2, 0.2, 0.8), wall)
+    add_wall_with_doorway(scene, "WallNorth", (-4, 4), (4.0, 4.2), 3, (0.5, 1.7), 2.2, wall)
     # West wall (x = -4).
     add_box(scene, "WallWest", (-4.1, 0.1, 1.5), (0.2, 8.2, 3), wall)
     # A pillar in the middle: the first 3D-character test hides behind it.
