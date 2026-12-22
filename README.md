@@ -177,7 +177,7 @@ Implemented CPU features:
 - Bresenham line drawing
 - Multi-object scenes (`render_scene`): several models with their own transforms and materials sharing one z-buffer and one shadow map
 - Procedural meshes (`renderer::procedural`): floor grid and disk, sphere, torus, torus knot, superformula supershapes, and a rippled twisted torus, with analytic normals and watertight seams
-- OBJ parser for `v`, `vt`, `vn`, polygonal `f` faces, `mtllib`, and `usemtl`
+- OBJ parser for `v`, `vt`, `vn`, polygonal `f` faces, `mtllib`, and `usemtl`; each face is shaded with its `usemtl` material, and faces before any `usemtl` use the default material (`--material` shades every face with one material instead)
 - Smooth vertex normals for meshes without `vn`: positions are welded, face normals are angle-weighted, and edges sharper than a crease angle stay hard (`--crease-angle`, default 60°)
 - MTL parser for `Ka`, `Kd`, `Ks`, `Ns`, alpha, diffuse maps, and normal-map keys
 - Fan triangulation for quads/ngons
@@ -190,13 +190,13 @@ Implemented CPU features:
 - Explicit render state: culling, front-face winding, depth test/write, fill mode, scissor, clear state, color write, and blending
 - Back-face culling before clipping, from the sign of the homogeneous `(x, y, w)` determinant, so culled faces skip clipping and vertex shading
 - Blend modes: off, source-over alpha, additive
-- Texture sampler wrap/filter modes: repeat, clamp, nearest, linear, simplified mipmap LOD
+- Texture sampler wrap/filter modes: repeat, clamp, nearest, linear, simplified mipmap LOD; texels are sampled at their centres, so edge texels get full width and repeat-wrapped textures tile without a seam
 - Material controls for base color, ambient, diffuse, specular, shininess, alpha, MTL defaults, and CLI overrides
 - Blinn-Phong specular: per-face in flat mode, per-vertex in Gouraud/texture/shadow modes, per-pixel in normal-map mode, and suppressed inside shadows
 - One world-space light vector shared by diffuse shading, specular, and the shadow-map camera
 - Shader-style vertex/fragment trait
 - Flat, Gouraud, checker/file texture, normal-map, normal-debug, shadow, and SSAO render modes
-- Perspective-correct interpolation for shader varyings
+- Perspective-correct interpolation for shader varyings, including on pieces cut by the clipper
 - Configurable shadow-map size, bias, and PCF filtering, from an orthographic directional shadow camera with its own clip planes
 - Debug outputs for depth, normals, shadow map, and AO
 
@@ -260,10 +260,10 @@ Current test coverage includes:
 - texture sampler wrap behavior
 - texture sampler linear and mipmap filtering
 - alpha and additive blending
-- attribute-preserving frustum clipping
+- attribute-preserving frustum clipping: pixels that survive a near or far cut sample the same texels as the uncut render
 - scissor and color-write state
 - front-face winding state
-- normal-map texture path
+- normal-map texture path, and smooth normal-map shading on models without UVs
 - Blinn-Phong specular: highlight peak, back-light rejection, and render-level highlight
 - unlit surfaces still write depth in every lit mode
 - faces without UVs do not inherit the previous face's texture coordinates
@@ -278,7 +278,10 @@ Current test coverage includes:
 - every render mode pinned bit for bit (image, depth, and debug maps)
 - procedural meshes: watertight and outward-wound after exact welding, unit normals agreeing with faces, expected counts, volumes within 2% of the analytic shapes, and back-face culling invisible on closed shapes
 - camera: the projection matches glam's reversed-Z infinite perspective, moving the eye closer enlarges the model, points along one eye ray land on one pixel, non-square frames keep square pixels, and rasterization reaches the frame edges
-- SSAO bounds and run-to-run determinism
+- SSAO bounds and run-to-run determinism; tilted planes and the near side of a depth step stay open, creases darken
+- per-face `usemtl` materials in every lit mode, with the default material for faces without one
+- texture sampling at texel centres, and empty textures sampling black
+- the CLI rejects output and shadow-map sizes above 16384
 - perspective-correct interpolation
 - deterministic golden checksum and golden-image comparison
 
@@ -294,11 +297,12 @@ The CPU renderer is the OpenGL-style reimplementation. The GPU viewer is intenti
 ## Known Limitations
 
 - Frustum clipping is implemented for this renderer's projection path, but it is not a full OpenGL conformance clipper.
-- Mipmap LOD uses a simplified screen-space triangle estimate, not GLSL derivatives.
-- Normal-map mode consumes either a CLI normal-map texture or an MTL normal-map key; tangent generation remains minimal.
+- Mipmap LOD uses a simplified screen-space triangle estimate, not GLSL derivatives, and for a face cut by the near plane it is estimated from the uncut face.
+- Normal-map mode consumes either a CLI normal-map texture or an MTL normal-map key. It perturbs the interpolated vertex normal in a tangent frame built per triangle from UV gradients, not a per-vertex tangent basis such as MikkTSpace.
+- Textures are per render, not per face: `usemtl` materials set each face's colour and lighting terms, while the diffuse and normal maps come from `--texture` and `--normal-map`, the `--material` material, or the first material.
 - The bundled textures are 4x4 PPMs, so the textured and mipmap gallery images show magnification; demonstrating minification needs a larger texture.
 - Shadow mapping supports configurable bias and simple 3x3 PCF, but not cascades or slope-scaled bias.
-- SSAO is deterministic and useful as a pipeline demonstration, but not physically based. It compares raw depth against a fixed threshold without using normals, so curved surfaces pick up faint per-triangle bands.
+- SSAO is deterministic and useful as a pipeline demonstration, but not physically based. It compares neighbouring depths against the surface's tangent plane, estimated from the depth buffer, with a fixed window and threshold, so its strength depends on resolution and depth range.
 - Blending supports alpha and additive modes, but not full `glBlendFunc`/`glBlendEquation` configurability.
 - The CPU renderer is optimized enough for portfolio evidence, not production real-time rendering.
 - There is no anti-aliasing (no MSAA); the demo reel supersamples 2×2 instead.

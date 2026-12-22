@@ -530,6 +530,7 @@ fn scene<'a>(
         model,
         transform,
         material: material(rgb, specular && shiny),
+        face_materials: &[],
     };
     let floor = SceneObject {
         model: &assets.floor,
@@ -542,6 +543,7 @@ fn scene<'a>(
             shininess: 1.0,
             alpha: 1.0,
         },
+        face_materials: &[],
     };
     let knot_spin = Mat4::from_rotation_y(0.9 * t) * Mat4::from_rotation_x(0.45);
     let bob = 0.08 * (2.0 * t).sin();

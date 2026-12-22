@@ -112,12 +112,12 @@ Rasterization samples at pixel centers and uses a top-left edge rule. A point ex
 
 ## Texture And Material Pipeline
 
-OBJ material libraries are resolved relative to the OBJ file. `usemtl` selects a material for following faces, and the CLI can select a named material explicitly with `--material`. Diffuse and normal maps from the material are used when the corresponding CLI texture path is absent.
+OBJ material libraries are resolved relative to the OBJ file. `usemtl` assigns a material to the faces that follow it, and faces before any `usemtl` use the default material. `--material` shades every face with one named material instead; CLI material flags override every material. Textures are per render, not per face: diffuse and normal maps come from `--texture` and `--normal-map`, else from the `--material` material, else from the first material in the library.
 
 The sampler supports:
 
 - `repeat` and `clamp` wrapping
-- nearest and bilinear filtering
+- nearest and bilinear filtering, with texel `i` covering `[i, i + 1) / size` and centred at `(i + 0.5) / size`, so edge texels are full width and repeat-wrapped textures tile without a seam
 - generated mip levels down to `1x1`
 - a simplified LOD estimate based on screen-space triangle area and UV span
 
@@ -145,7 +145,7 @@ The `wgpu` viewer exists separately because `wgpu` delegates rasterization to th
 - No stencil buffer, multisampling, cubemaps, instancing, or uniform-buffer abstraction.
 - Shadow mapping uses configurable fixed bias and simple PCF, not slope-scaled bias or cascades.
 - Lighting is a single directional light with Lambert diffuse and Blinn-Phong specular in 8-bit colour; there is no gamma-correct pipeline, point light, or PBR model.
-- SSAO is deterministic and useful for demonstrating a post-process pass, not physically based. It thresholds raw depth differences without normals, so it shades each planar triangle of a curved surface by its slope.
+- SSAO is deterministic and useful for demonstrating a post-process pass, not physically based. Each sample is compared against the surface's tangent plane, estimated from neighbouring depths: the smaller one-sided difference, so a depth jump on one side does not tilt it, and a level plane where the two differences have opposite signs (a ridge or a valley, such as a one-pixel post in front of a wall). Open slopes stay unshaded and creases darken. It uses no normals, and its window and threshold are fixed, so its strength depends on resolution and depth range.
 
 ## What To Look At In The Code
 

@@ -569,6 +569,7 @@ mod tests {
                     model: &model,
                     transform: Mat4::IDENTITY,
                     material: Material::default(),
+                    face_materials: &[],
                 };
                 render_scene(&[object], &options, 2.0).image
             };

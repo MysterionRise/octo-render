@@ -13,6 +13,10 @@ use std::process;
 use std::str::FromStr;
 use std::time::Instant;
 
+/// Largest accepted output or shadow-map side. A 16384 x 16384 frame already
+/// needs about 1 GiB for colour and depth.
+const MAX_DIMENSION: u32 = 16384;
+
 #[derive(Debug)]
 struct Cli {
     model: PathBuf,
@@ -111,7 +115,7 @@ fn run() -> Result<(), String> {
         },
     )?;
     let selected_material = select_material(&model, cli.material_name.as_deref())?;
-    let material = resolve_material(&cli, selected_material);
+    let (material, face_materials) = render_materials(&cli, &model, selected_material);
     let texture_path = cli
         .texture
         .clone()
@@ -173,6 +177,7 @@ fn run() -> Result<(), String> {
             filter: cli.texture_filter,
         },
         material,
+        face_materials,
         shadow: cli.shadow,
         near_plane: cli.near,
         far_plane: cli.far,
@@ -252,6 +257,27 @@ fn select_material<'a>(
     }
 
     Ok(model.materials.first())
+}
+
+/// The default material and the per-face palette for a render. With
+/// `--material`, every face uses that material. Without it, faces assigned a
+/// material with `usemtl` use it and the rest use the default material; CLI
+/// material flags override both.
+fn render_materials(
+    cli: &Cli,
+    model: &Model,
+    selected: Option<&ObjMaterial>,
+) -> (Material, Vec<Material>) {
+    if cli.material_name.is_some() {
+        (resolve_material(cli, selected), Vec::new())
+    } else {
+        let palette = model
+            .materials
+            .iter()
+            .map(|obj_material| resolve_material(cli, Some(obj_material)))
+            .collect();
+        (resolve_material(cli, None), palette)
+    }
 }
 
 fn resolve_material(cli: &Cli, selected: Option<&ObjMaterial>) -> Material {
@@ -389,6 +415,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
 
     if cli.width == 0 || cli.height == 0 {
         return Err("--width and --height must be greater than zero".to_string());
+    }
+    if cli.width > MAX_DIMENSION || cli.height > MAX_DIMENSION || cli.shadow.size > MAX_DIMENSION {
+        return Err(format!(
+            "--width, --height and --shadow-size must be at most {MAX_DIMENSION}"
+        ));
     }
     if cli.light.length_squared() < 1e-6 {
         return Err("--light must not be the zero vector".to_string());
@@ -535,8 +566,8 @@ Usage:
 
 Options:
   --model <path>       OBJ model to render [default: resources/teapot.obj]
-  --width <px>         Output width [default: 1024]
-  --height <px>        Output height [default: 1024]
+  --width <px>         Output width, at most 16384 [default: 1024]
+  --height <px>        Output height, at most 16384 [default: 1024]
   --shader <mode>      One of: {}
   --output <path>      Output image path [default: renders/teapot-shadow.png]
   --camera <x,y,z>     Camera eye in normalized scene space [default: 0,0.5,6]
@@ -561,14 +592,16 @@ Options:
   --normal-map <path>  Normal-map image used by --shader normal-map
   --texture-wrap <mode> Texture wrap: repeat, clamp [default: repeat]
   --texture-filter <mode> Texture filter: nearest, linear, mipmap [default: nearest]
-  --material <name>    OBJ/MTL material to use when the model has materials
+  --material <name>    Shade every face with this OBJ/MTL material. Without it,
+                       faces use their usemtl material, others the defaults
   --base-color <r,g,b> Material base color [default: 220,220,220]
   --ambient <value>    Ambient material factor [default: 0]
   --diffuse <value>    Diffuse material factor [default: 1]
   --specular <value>   Specular material factor [default: 0]
   --shininess <value>  Blinn-Phong exponent, like MTL Ns [default: 32]
   --alpha <value>      Material alpha for blend modes [default: 1]
-  --shadow-size <px>   Square shadow-map size [default: output dimensions]
+  --shadow-size <px>   Square shadow-map size, at most 16384
+                       [default: output dimensions]
   --shadow-bias <z>    Shadow-map depth bias [default: 4]
   --shadow-filter <mode> Shadow filter: none, pcf [default: none]
   --help               Show this help
@@ -580,6 +613,67 @@ Options:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::FaceVertex;
+
+    fn args(list: &[&str]) -> std::vec::IntoIter<String> {
+        list.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn faces_without_usemtl_use_the_default_material() {
+        let painted = Material {
+            base_color: Rgb([200, 40, 40]),
+            ..Material::default()
+        };
+        let fv = |v| FaceVertex {
+            v,
+            vt: None,
+            vn: None,
+        };
+        let model = Model {
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            texcoords: Vec::new(),
+            normals: Vec::new(),
+            faces: vec![[fv(0), fv(1), fv(2)], [fv(0), fv(2), fv(1)]],
+            materials: vec![ObjMaterial {
+                name: "painted".to_string(),
+                material: painted,
+                diffuse_map: None,
+                normal_map: None,
+            }],
+            face_materials: vec![Some(0), None],
+        };
+
+        let cli = parse_args(args(&["--ambient", "0.3"])).unwrap();
+        let selected = select_material(&model, None).unwrap();
+        let (fallback, palette) = render_materials(&cli, &model, selected);
+        assert_eq!(fallback.base_color, Material::default().base_color);
+        assert_eq!(palette.len(), 1);
+        assert_eq!(palette[0].base_color, painted.base_color);
+        // CLI overrides reach both the fallback and every palette entry.
+        assert_eq!(fallback.ambient, 0.3);
+        assert_eq!(palette[0].ambient, 0.3);
+
+        let cli = parse_args(args(&["--material", "painted"])).unwrap();
+        let selected = select_material(&model, Some("painted")).unwrap();
+        let (only, palette) = render_materials(&cli, &model, selected);
+        assert_eq!(only.base_color, painted.base_color);
+        assert!(palette.is_empty());
+    }
+
+    #[test]
+    fn sizes_above_the_limit_are_rejected() {
+        let limit = MAX_DIMENSION.to_string();
+        let over = (MAX_DIMENSION + 1).to_string();
+        assert!(parse_args(args(&["--width", &limit, "--height", &limit])).is_ok());
+        for flag in ["--width", "--height", "--shadow-size"] {
+            let err = parse_args(args(&[flag, &over])).unwrap_err();
+            assert!(err.contains("at most"), "{flag}: {err}");
+        }
+    }
 
     #[test]
     fn cli_parses_render_state_flags() {
