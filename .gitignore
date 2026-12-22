@@ -22,3 +22,9 @@ AGENTS.md
 
 # Legacy single-output render artifact. Portfolio renders live in renders/.
 output.tga
+
+# Painted-room kit: the bpy environment and exported passes
+.venv-bpy/
+painted-room-out/
+room-passes/
+__pycache__/
