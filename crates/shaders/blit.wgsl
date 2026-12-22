@@ -5,6 +5,7 @@ struct PostProcessParams {
     fog_params: vec4<f32>,  // [fog_enabled, fog_near, fog_far, fog_density]
     color_grade: vec4<f32>, // [exposure, contrast, saturation, vignette_strength]
     tint: vec4<f32>,        // RGB tint + _pad
+    camera_planes: vec4<f32>, // [near, far, _pad, _pad] of the scene camera
 }
 
 @group(0) @binding(0)
@@ -74,7 +75,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             i32(input.texcoord.y * f32(dims.y))
         );
         let raw_depth = textureLoad(depth_texture, depth_uv, 0);
-        let linear_depth = linearize_depth(raw_depth, 1.0, 1000.0);
+        let linear_depth = linearize_depth(raw_depth, params.camera_planes.x, params.camera_planes.y);
         let fog_factor = clamp((linear_depth - fog_near) / (fog_far - fog_near), 0.0, 1.0);
         color = mix(color, params.fog_color.rgb, fog_factor);
     }

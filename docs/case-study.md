@@ -40,7 +40,7 @@ The fourth important issue was evidence. The project now has deterministic golde
 
 ## Correctness Strategy
 
-The test suite covers parser behavior, MTL loading, rasterization, top-left shared-edge behavior, depth state, culling, front-face winding, texture wrapping/filtering/mipmaps, blending, scissor/color-write state, frustum clipping, specular highlights, unlit depth writes, shadow casting and PCF, shadow-pass state isolation, debug outputs, SSAO determinism, and golden-image output.
+The test suite covers parser behavior, MTL loading, rasterization, top-left shared-edge behavior, depth state, culling, front-face winding, texture wrapping/filtering/mipmaps and texel-centre sampling, per-face `usemtl` materials, blending, scissor/color-write state, frustum clipping, specular highlights, unlit depth writes, shadow casting and PCF, shadow-pass state isolation, debug outputs, SSAO determinism, and golden-image output.
 
 The renderer intentionally keeps several outputs deterministic so regressions are visible in tests:
 
@@ -64,7 +64,7 @@ The renderer is still intentionally smaller than OpenGL:
 - no stencil buffer, MSAA, cubemaps, instancing, or shader language
 - blending supports alpha/additive modes, not arbitrary blend equations
 - shadow mapping uses fixed bias and simple PCF
-- SSAO is deterministic and useful for pipeline demonstration, not physically based; its depth-only test bands curved surfaces
+- SSAO is deterministic and useful for pipeline demonstration, not physically based; its depth-only tangent-plane test has a fixed window and threshold
 - CPU performance is educational and measurable, not production real-time
 
 ## Next Work

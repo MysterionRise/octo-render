@@ -79,7 +79,7 @@ The benchmarks show the same shape a software renderer should show:
 
 - resolution increases cost because more pixels are visited
 - bilinear and mipmap sampling cost more than nearest sampling
-- PCF costs more than a single shadow-map compare
+- PCF and a single shadow-map compare measure within run noise of each other on the teapot, so shadow cost is dominated by the extra depth pass, not by the filter
 - clipping adds geometry work but is small compared with covered-pixel work for normal scenes
 - top-left raster correctness costs more than the older looser coverage path, so the published numbers now favor correctness over peak speed
 

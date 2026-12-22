@@ -9,6 +9,9 @@ pub struct PostProcessParams {
     pub fog_params: [f32; 4],  // [fog_enabled, fog_near, fog_far, fog_density]
     pub color_grade: [f32; 4], // [exposure, contrast, saturation, vignette_strength]
     pub tint: [f32; 4],        // RGB tint + _pad
+    /// [near, far, _, _] of the camera that drew the depth buffer, used to
+    /// turn stored depth back into view distance for fog.
+    pub camera_planes: [f32; 4],
 }
 
 impl Default for PostProcessParams {
@@ -18,6 +21,7 @@ impl Default for PostProcessParams {
             fog_params: [0.0, 50.0, 500.0, 1.0],
             color_grade: [1.0, 1.0, 1.0, 0.0],
             tint: [1.0, 1.0, 1.0, 1.0],
+            camera_planes: [0.1, 1000.0, 0.0, 0.0],
         }
     }
 }

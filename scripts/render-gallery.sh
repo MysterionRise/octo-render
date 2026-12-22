@@ -25,7 +25,7 @@ key_light=(--light=-1,1,1)
 shiny=(--ambient 0.08 --specular 0.5 --shininess 48)
 
 # Hero: smooth normals, shadow map with PCF, and Blinn-Phong specular together.
-# SSAO is shown in its own cell: its depth-only occlusion bands curved surfaces.
+# SSAO is shown in its own cell, with its debug map.
 render --model resources/teapot.obj --width 1024 --height 768 --shader shadow \
     "${key_light[@]}" "${shiny[@]}" --shadow-filter pcf --camera 0,0.4,4.4 \
     --output renders/hero.png --debug-dir renders/debug/hero

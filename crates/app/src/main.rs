@@ -72,7 +72,7 @@ impl App {
             camera: OrbitCamera::new(200.0, 16.0 / 9.0),
             mouse_pressed: false,
             last_mouse_pos: None,
-            light_dir: [1.0, 1.0, -1.0],
+            light_dir: [1.0, 1.0, 1.0],
             current_model_idx: 0,
             model_changed: false,
             base_color: [0.8, 0.6, 0.4],
@@ -446,6 +446,7 @@ impl App {
             ],
             color_grade: [self.exposure, self.contrast, self.saturation, self.vignette],
             tint: [self.tint[0], self.tint[1], self.tint[2], 1.0],
+            camera_planes: [self.camera.near, self.camera.far, 0.0, 0.0],
         };
         render
             .post_process

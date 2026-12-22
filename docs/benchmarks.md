@@ -150,11 +150,11 @@ Most of the change is coverage. At the new 45° default the teapot covers about 
 
 ## Interpreting The Numbers
 
-The renderer is pixel-work dominated. A large triangle can cost more than many tiny triangles because the CPU path loops over covered pixels, computes deterministic top-left coverage, performs depth testing, and runs fragment shading directly in Rust.
+At large frames the renderer is pixel-work dominated: a large triangle can cost more than many tiny triangles because the CPU path loops over covered pixels, computes deterministic top-left coverage, performs depth testing, and runs fragment shading directly in Rust. At the 128x128 frames of the full-frame benchmarks, per-triangle work dominates instead, as the culling measurements above show.
 
 The clipping path adds a small amount of CPU work on the tiny benchmark scene: 345.21 us unclipped versus 359.84 us when the triangle crosses the near plane. That cost buys clipped-triangle emission with preserved varyings.
 
-Linear texture filtering is visibly more expensive than nearest sampling because every texture lookup samples and blends four texels. Mipmap sampling has similar cost in this small textured-quad scene because the selected mip level quickly reduces texel footprint. Alpha and additive blending are more expensive than replacement writes because they read the destination color and perform per-channel math.
+Linear texture filtering is visibly more expensive than nearest sampling because every texture lookup samples and blends four texels. Mipmap sampling costs about the same as linear here because the 4x4 checker is magnified, so the mipmap filter samples level 0 bilinearly; this benchmark does not exercise minification. Alpha and additive blending are more expensive than replacement writes because they read the destination color and perform per-channel math.
 
 The full-frame numbers are slower than the older near-plane-only renderer because they now include six-plane clipping, deterministic top-left raster behavior, blend-capable color writes, and material/sampler state. This is the right tradeoff for the CTO portfolio goal: correctness and defensible evidence over screenshot-only speed.
 
