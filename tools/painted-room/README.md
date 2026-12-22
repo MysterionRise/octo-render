@@ -61,6 +61,7 @@ A full 1920x1080 export of the demo room takes 20 to 28 s on an M1 Max: 8 to 11 
 - Work in metres, with one camera and one sun lamp as the key light.
 - Keep viewport and render settings the same. The rays see the viewport version of each object, and Cycles renders the render version; the script warns about objects or modifiers that differ.
 - Every solid object counts. Transparent or alpha-cut materials are solid to the rays.
+- Make each flat wall or floor one object. Every object gets an outline, so pieces that sit flush leave guide lines where there is no visible edge. The painter may paint those lines in, and the overlay check marks the painting down if they don't.
 
 ## Outputs
 
@@ -95,13 +96,13 @@ Results on the demo room at 960x540, with stand-ins for a painting:
 
 | Stand-in | Score | Chance level | Verdict |
 | --- | ---: | ---: | --- |
-| `colour.png` itself | 98.8% | 71.5% | lines up |
-| Oil-paint filter (ImageMagick `-paint 4`) | 95.5% | 51.0% | lines up |
-| Blurred, 1.5 px | 97.6% | 72.3% | lines up |
-| Shifted 2 px right, 1 down | 98.7% | 69.8% | lines up |
-| Blurred, 3 px | 96.6% | 83.3% | too soft to confirm |
-| Shifted 4 px right, 3 down | 70.6% | 74.3% | drifted |
-| Shifted 6 px right, 4 down | 66.2% | 72.6% | drifted |
+| `colour.png` itself | 99.9% | 71.8% | lines up |
+| Oil-paint filter (ImageMagick `-paint 4`) | 97.5% | 51.6% | lines up |
+| Blurred, 1.5 px | 99.6% | 73.7% | lines up |
+| Shifted 2 px right, 1 down | 99.4% | 70.2% | lines up |
+| Blurred, 3 px | 98.3% | 84.8% | too soft to confirm |
+| Shifted 4 px right, 3 down | 70.8% | 74.9% | drifted |
+| Shifted 6 px right, 4 down | 66.6% | 73.0% | drifted |
 
 These stand-ins are filters, not paintings. Calibrate the thresholds on the first real painting.
 
