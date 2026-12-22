@@ -14,7 +14,7 @@ The test has five steps:
 
 ## Running
 
-With the Blender app (tested with Blender 5.0; written for 4.2 or newer):
+With the Blender app (tested with Blender 5.3.1; written for 4.2 or newer):
 
 ```bash
 # The sample room: an 8 x 8 m corner room with a doorway, a pillar, a table and crates
@@ -24,7 +24,7 @@ blender --background --python tools/painted-room/export_passes.py -- --demo-room
 blender --background room.blend --python tools/painted-room/export_passes.py -- --out room-passes
 ```
 
-Without the Blender app, use the `bpy` module, which needs Python 3.11 and downloads about 400 MB:
+Without the Blender app, use the `bpy` module (tested with 5.0.1), which needs Python 3.11 and downloads about 400 MB:
 
 ```bash
 uv venv --python 3.11 .venv-bpy
@@ -35,6 +35,10 @@ VIRTUAL_ENV=.venv-bpy uv pip install bpy
 Check a painting against the passes:
 
 ```bash
+# With the Blender app
+blender --background --python tools/painted-room/export_passes.py -- --out room-passes --overlay painting.png
+
+# With the bpy module
 .venv-bpy/bin/python tools/painted-room/export_passes.py --out room-passes --overlay painting.png
 ```
 
@@ -50,7 +54,7 @@ Check a painting against the passes:
 | `--skip-colour` | off | Write only the data passes; no Cycles render |
 | `--overlay PAINTING` | none | Score a painting and write `overlay.png`; exits 1 unless it lines up |
 
-A full 1920x1080 export of the demo room takes 20 to 25 s on an M1 Max: about 8 s of rays and 12 to 14 s of Cycles.
+A full 1920x1080 export of the demo room takes 20 to 28 s on an M1 Max: 8 to 11 s of rays and 12 to 15 s of Cycles.
 
 ### Blocking out your own room
 
@@ -105,4 +109,4 @@ These stand-ins are filters, not paintings. Calibrate the thresholds on the firs
 
 - `shadow.png` covers only one sun, with hard shadows from the sun's centre. Other lamps, and the soft edges from the sun's angle in Cycles, are not in it.
 - Normals are face normals of the evaluated mesh. Smooth-shading normals are not interpolated.
-- The kit has been run with the `bpy` 5.0.1 module on macOS, not yet with the Blender app or with Blender 4.x.
+- The kit has been run on macOS with the Blender 5.3.1 app and the `bpy` 5.0.1 module. Both write byte-identical depth, normals, shadow, ID and outline passes; only the Cycles noise in `colour.png` differs. It has not been run with Blender 4.x or on Linux or Windows.
