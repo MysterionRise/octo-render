@@ -7,3 +7,6 @@ edition = "2021"
 octo-core = { path = "../core" }
 glam = "0.32"
 log = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

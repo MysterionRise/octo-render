@@ -1,3 +1,5 @@
+mod room;
+
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
@@ -511,6 +513,18 @@ impl App {
 
 fn main() {
     env_logger::init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!("{}", room::USAGE);
+            return;
+        }
+        if let Err(message) = room::Options::parse(&args).and_then(room::run) {
+            eprintln!("error: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let event_loop = EventLoop::new().unwrap();
     let mut app = App::new();
     event_loop.run_app(&mut app).unwrap();

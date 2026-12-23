@@ -156,6 +156,8 @@ Run the interactive GPU viewer:
 cargo run --release -p octo-app
 ```
 
+It can also walk a 3D figure around a painted room; see [Painted-Room Kit](#painted-room-kit).
+
 ## Pipeline
 
 ```mermaid
@@ -296,7 +298,11 @@ The CPU renderer is the OpenGL-style reimplementation. The GPU viewer is intenti
 
 ## Painted-Room Kit
 
-[`tools/painted-room/`](tools/painted-room/README.md) prepares the go/no-go test for a painted-background renderer. It exports reference passes from a Blender blockout of one room: colour, depth, normals, sun shadow, object IDs and guide lines. It also includes a brief for the painter, and checks whether a finished painting still lines up with the geometry.
+[`tools/painted-room/`](tools/painted-room/README.md) prepares the go/no-go test for a painted-background renderer. It exports reference passes from a Blender blockout of one room: colour, depth, normals, sun shadow, object IDs and guide lines. It also includes a brief for the painter, a script that paints the room with a local image model, and a check that a finished painting still lines up with the geometry and the light.
+
+`octo-app --room` then puts a 3D figure in the painting. Painted objects hide it, its shadow falls on the paint in the painting's own shadow colours, and it is lit by the same sun.
+
+![A 3D figure half-hidden behind a painted pillar](tools/painted-room/painted-room-viewer.jpg)
 
 ## Known Limitations
 

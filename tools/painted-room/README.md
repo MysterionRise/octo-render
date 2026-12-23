@@ -2,13 +2,14 @@
 
 This kit runs the go/no-go test for a painted-background renderer: can one room be painted so that it lines up with 3D geometry? A renderer can only put 3D characters behind a painted pillar, light them to match the painting and cast their shadows onto it if the painting matches the geometry pixel for pixel.
 
-The test has five steps:
+The test has six steps:
 
 1. Block out the room in Blender, or use the demo room.
 2. Export the reference passes with `export_passes.py`.
-3. Send the painter `colour.png`, `edges.png`, `shadow.png`, `ids.png` and [PAINTER_BRIEF.md](PAINTER_BRIEF.md).
+3. Send the painter `colour.png`, `edges.png`, `shadow.png`, `ids.png` and [PAINTER_BRIEF.md](PAINTER_BRIEF.md), or paint the room with an image model on your own computer with `paint_room.py`.
 4. Check the finished painting with `--overlay`. It passes when the verdict is "lines up".
 5. Keep the passes with the painting. The renderer needs `depth.png`, `normals.png`, `shadow.png`, `scene.json` and `blockout.obj`.
+6. Walk a 3D figure around the painted room with `octo-app`.
 
 ![Demo room passes: colour, guide lines over colour, depth; normals, sun shadow, object IDs](demo-passes.png)
 
@@ -41,6 +42,16 @@ blender --background --python tools/painted-room/export_passes.py -- --out room-
 # With the bpy module
 .venv-bpy/bin/python tools/painted-room/export_passes.py --out room-passes --overlay painting.png
 ```
+
+Paint the room with an image model. The first run downloads about 40 GB, and a 1920x1080 painting then takes 7 to 8 minutes on an M1 Max with 64 GB:
+
+```bash
+uv venv --python 3.11 .venv-paint
+VIRTUAL_ENV=.venv-paint uv pip install torch diffusers==0.43.0 transformers accelerate pillow numpy
+.venv-paint/bin/python tools/painted-room/paint_room.py --passes room-passes
+```
+
+The prompt and settings are in `demo-room-painting.json`; the script's header explains them. For your own room, copy that file, change the prompt and pass it with `--jobs`. The underpainting picks its colours by object name (`STROKES` in the script). Names that don't start with one of those get wood colours, so add your own there and look at the result with `--guides-only` first.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -83,31 +94,57 @@ Depth, normals, shadow and IDs come from one ray per pixel centre, cast through 
 
 These passes were checked against Cycles' own coverage of each pixel. Coverage matched for orthographic and perspective cameras, landscape and portrait canvases, and cameras with lens shift, on every pixel except anti-aliased edges.
 
+## Walking around the painted room
+
+```bash
+cargo run --release -p octo-app -- --room room-passes --painting room-passes/paintings/demo-room.png --at 0.25,1.35
+```
+
+![A 3D figure half-hidden behind the painted pillar](painted-room-viewer.jpg)
+
+WASD or the arrow keys walk, and Esc quits. Without `--painting`, the viewer shows `colour.png`, so a blockout can be tried before it is painted. `--shot out.png` saves one picture without opening a window, and `--help` lists the other options.
+
+- **Hiding:** the painting is drawn with the depths from `depth.png`, so painted objects hide the figure through the ordinary depth test. The room without a figure is the painting, unchanged.
+- **Shadow on the painting:** where the figure blocks the sun, the paint changes to the colour the painter used for shadows on the same object. Paint that is already in shadow stays as it is. The colours are measured from the painting with `shadow.png` and `ids.png`.
+- **Light on the figure:** the sun comes from `scene.json`, and `blockout.obj` casts the room's shadows onto the figure.
+- **Walking:** `blockout.obj` also says where the floor is and what is in the way. The floor is the level with the most upward-facing area, and stairs or slopes are not supported.
+
+The figure is a stand-in made of rounded limbs. It has no textures or animation files.
+
 ## How the overlay check works
 
 The check finds the painting's strongest edges, the top 15% of brightness gradients. It then scores the share of outline pixels that have one of those edges within 2 pixels.
 
 - **Relative threshold:** soft, painterly edges still count, because a blurred edge stays among the strongest where it is.
 - **Chance level:** the same score measured against outlines moved 4 to 6 pixels. A busy painting scores well by accident; an aligned one scores far above its chance level.
-- **Verdict:** "lines up" when the score is at least 90% and at least 15 points above the chance level. The command exits 1 otherwise.
+- **Floor shadows:** the brightness of the paint inside the sun's shadows on the floor, compared with the lit floor beside them. The render has 0.45, and 1.00 means that no shadow is painted where the sun casts one. Outlines alone cannot catch a painting that is lit from the wrong side.
+- **Verdict:** "lines up" when the score is at least 90% and at least 15 points above the chance level, and floor shadows are at most 0.80. The command exits 1 otherwise. Rooms with too little shadow on the floor skip that last test.
 - **`overlay.png`:** the painting with the outlines drawn in magenta, to see where it drifted.
 
 Results on the demo room at 960x540, with stand-ins for a painting:
 
-| Stand-in | Score | Chance level | Verdict |
-| --- | ---: | ---: | --- |
-| `colour.png` itself | 99.9% | 71.8% | lines up |
-| Oil-paint filter (ImageMagick `-paint 4`) | 97.5% | 51.6% | lines up |
-| Blurred, 1.5 px | 99.6% | 73.7% | lines up |
-| Shifted 2 px right, 1 down | 99.4% | 70.2% | lines up |
-| Blurred, 3 px | 98.3% | 84.8% | too soft to confirm |
-| Shifted 4 px right, 3 down | 70.8% | 74.9% | drifted |
-| Shifted 6 px right, 4 down | 66.6% | 73.0% | drifted |
+| Stand-in | Score | Chance level | Floor shadows | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| `colour.png` itself | 99.9% | 72.3% | 0.45 | lines up |
+| Oil-paint filter (ImageMagick `-paint 4`) | 97.9% | 51.7% | 0.44 | lines up |
+| Blurred, 1.5 px | 99.6% | 74.6% | 0.44 | lines up |
+| Shifted 2 px right, 1 down | 99.6% | 70.6% | 0.46 | lines up |
+| Blurred, 3 px | 98.4% | 85.0% | 0.46 | too soft to confirm |
+| Shifted 4 px right, 3 down | 71.9% | 74.6% | 0.46 | drifted |
+| Shifted 6 px right, 4 down | 65.8% | 72.9% | 0.48 | drifted |
 
-These stand-ins are filters, not paintings. Calibrate the thresholds on the first real painting.
+Results on paintings from `paint_room.py`:
+
+| Painting | Score | Chance level | Floor shadows | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| `demo-room-painting.json`, 1920x1080, specks outside the room removed | 99.6% | 74.0% | 0.39 | lines up |
+| Guided by outlines only, from noise, 960x540 enlarged | 90.3% | 65.8% | 0.96 | floor shadows missing |
+
+The scores of the renders move by about a point between exports, because Cycles noise differs.
 
 ## Limits
 
+- The viewer and `paint_room.py` have only been run on macOS, on one M1 Max. The viewer needs a Metal or Vulkan GPU, and no image side may be longer than 8192 pixels.
 - `shadow.png` covers only one sun, with hard shadows from the sun's centre. Other lamps, and the soft edges from the sun's angle in Cycles, are not in it.
 - Normals are face normals of the evaluated mesh. Smooth-shading normals are not interpolated.
 - The kit has been run on macOS with the Blender 5.3.1 app and the `bpy` 5.0.1 module. Both write byte-identical depth, normals, shadow, ID and outline passes; only the Cycles noise in `colour.png` differs. It has not been run with Blender 4.x or on Linux or Windows.

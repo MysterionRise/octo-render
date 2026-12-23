@@ -79,3 +79,21 @@ impl GpuContext {
         }
     }
 }
+
+/// A device with no window, for rendering to images. `None` without a GPU.
+pub async fn headless() -> Option<(Device, Queue)> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL | wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })
+        .await?;
+    adapter
+        .request_device(&wgpu::DeviceDescriptor::default(), None)
+        .await
+        .ok()
+}
