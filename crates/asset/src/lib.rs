@@ -1,3 +1,5 @@
+pub mod room;
+
 use glam::{Vec2, Vec3};
 use octo_core::{FaceVertex, Model};
 use std::fs::File;

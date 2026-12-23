@@ -522,6 +522,28 @@ def outline_match(rgb, outlines):
     return score, float(chance)
 
 
+def shadow_match(rgb, normals, shadow, ids):
+    """Brightness of the painting inside the sun's shadows on the floor, over
+    the lit floor right next to them: 1.0 means no shadow is painted there.
+
+    The floor is the object with the most upward-facing pixels. Returns None
+    when it has too little cast shadow to judge.
+    """
+    up = normals[:, :, 2] > 0.95  # 8-bit normals: 1.0 is straight up
+    codes = (np.round(ids * 255).astype(np.int64) * (65536, 256, 1)).sum(-1)
+    found, counts = np.unique(codes[up & (codes > 0)], return_counts=True)
+    if len(found) == 0:
+        return None
+    floor = up & (codes == found[counts.argmax()])
+    shaded = floor & (shadow < 0.5)
+    core = shaded & ~dilate(~shaded, 4)  # leave out soft edges
+    beside = floor & ~shaded & ~dilate(shaded, 4) & dilate(shaded, 40)
+    if core.sum() < 200 or beside.sum() < 200:
+        return None
+    luminance = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    return float(np.median(luminance[core]) / max(np.median(luminance[beside]), 1e-3))
+
+
 # --- Export ---------------------------------------------------------------------
 
 
@@ -717,16 +739,28 @@ def overlay(args):
     image[outlines] = (255, 0, 255)
     path = os.path.join(args.out, "overlay.png")
     write_png(path, image)
+    normals, shadow, ids = (
+        read_image_rgb(os.path.join(args.out, f"{name}.png"))
+        for name in ("normals", "shadow", "ids")
+    )
+    shade = shadow_match(painting, normals, shadow[:, :, 0], ids)
     baseline = info.get("outline_match_baseline")
     print(f"wrote {os.path.abspath(path)}")
     print(f"painting outline match: {score:.1%} (chance level {chance:.1%})")
     if baseline is not None:
         print(f"colour.png outline match: {baseline:.1%}")
+    if shade is None:
+        print("floor shadows: too little cast shadow in this room to check")
+    else:
+        print(f"floor shadows: {shade:.2f} of the brightness of the lit floor beside them")
     if score < 0.90:
         print("verdict: outlines have drifted; magenta lines in overlay.png show where")
         return False
     if score - chance < 0.15:
         print("verdict: edges too soft or too busy to confirm alignment; check overlay.png by eye")
+        return False
+    if shade is not None and shade > 0.80:
+        print("verdict: outlines line up, but floor shadows are missing or fall elsewhere")
         return False
     print("verdict: lines up")
     return True

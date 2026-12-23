@@ -23,7 +23,8 @@ pub struct ShadowPass {
 }
 
 impl ShadowPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `cull` is `None` for meshes that may have single-sided surfaces.
+    pub fn new(device: &wgpu::Device, cull: Option<wgpu::Face>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Shadow Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/shadow.wgsl").into()),
@@ -83,7 +84,7 @@ impl ShadowPass {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: cull,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
@@ -173,7 +174,8 @@ impl ShadowPass {
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
 
-        for mesh in meshes {
+        // wgpu rejects slices of empty buffers.
+        for mesh in meshes.iter().filter(|m| m.index_count > 0) {
             render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             render_pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             render_pass.draw_indexed(0..mesh.index_count, 0, 0..1);

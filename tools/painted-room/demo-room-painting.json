@@ -1,0 +1,14 @@
+{
+  "prompt": "An Expressionist oil painting of an empty corner room, seen from high above at an angle like a stage set with the front walls and ceiling removed. Two plain plaster walls meet at the back corner, painted in long loose strokes of deep teal, sea green and touches of sickly ochre that run all the way to every edge and corner of each wall. The walls are bare: no pictures, no frames, no panels, no murals. The bare floor is painted in long directional strokes of burnt orange, rust and violet. A single smooth round stone pillar stands in the middle of the floor, pale grey-blue. Behind it stands a simple wooden table with four thin legs. A long low wooden box lies against the left wall. Three wooden crates are piled beside a dark open doorway in the right wall. Low evening sunlight comes from behind the viewer, so long violet-black shadows of the pillar, the table and the crates stretch away from the viewer, up across the floor towards the back left corner. Thick impasto oil paint on canvas, bold visible brush strokes, strong unnatural colour, uneasy melancholy mood, crisp dark contours around every object and straight clean wall edges. Everything outside the room is flat, plain, very dark blue-black. The room is empty and silent.",
+  "jobs": [
+    {
+      "name": "demo-room",
+      "control": "edges+shadow",
+      "scale": 0.8,
+      "size": "full",
+      "seed": 1,
+      "start": 2,
+      "base_image": "brushwork"
+    }
+  ]
+}
