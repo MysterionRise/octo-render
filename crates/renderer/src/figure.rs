@@ -15,6 +15,9 @@ const DARK: f32 = 3.0;
 /// Metres walked in two steps. Moving the figure by exactly this much for each
 /// turn of `phase` keeps its feet from sliding on the floor.
 pub const CYCLE: f32 = 1.35;
+/// How far the figure's elbows reach to either side, in metres.
+pub const HALF_WIDTH: f32 = 0.305;
+
 /// Share of the cycle that each foot spends on the floor.
 const STANCE: f32 = 0.6;
 /// How far in front of the hip the heel lands.
@@ -244,6 +247,9 @@ mod tests {
             let (low, high) = ys.fold((f32::MAX, f32::MIN), |(l, h), y| (l.min(y), h.max(y)));
             assert!((-1e-5..3e-3).contains(&low), "feet at {low}");
             assert!((1.65..1.85).contains(&high), "height {high}");
+            let widths = vertices.iter().map(|v| v.position[0].abs());
+            let width = widths.fold(0.0, f32::max);
+            assert!((HALF_WIDTH - 0.02..HALF_WIDTH).contains(&width), "{width}");
             for t in indices.chunks_exact(3) {
                 let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(vertices[t[k] as usize].position));
                 let face = (b - a).cross(c - a);

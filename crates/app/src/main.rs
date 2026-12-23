@@ -113,7 +113,7 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         self.camera.aspect = size.width as f32 / size.height as f32;
 
-        let shadow_pass = ShadowPass::new(&gpu.device);
+        let shadow_pass = ShadowPass::new(&gpu.device, Some(wgpu::Face::Back));
         let forward_pass = ForwardPass::new(&gpu.device, &gpu.queue, &shadow_pass);
         let framebuffer = Framebuffer::new(&gpu.device, size.width, size.height);
         let mut post_process = PostProcessPass::new(&gpu.device, gpu.surface_format);

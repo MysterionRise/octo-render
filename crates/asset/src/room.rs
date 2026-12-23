@@ -195,6 +195,18 @@ fn luminance(c: Vec3) -> f32 {
     c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
+/// Lay the painting over black, because painters may leave the outside of the
+/// room transparent and the colours under transparent pixels mean nothing.
+fn flatten(painting: &mut [u8]) {
+    for p in painting.chunks_exact_mut(4) {
+        let alpha = p[3] as u16;
+        for v in &mut p[..3] {
+            *v = ((*v as u16 * alpha + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
+}
+
 /// Paints the sun's shadow over the whole picture, in the colours the painter
 /// used for cast shadows. Each object gets its own shadow colour, and lighter
 /// strokes stay lighter. Objects without enough lit and shadowed paint to
@@ -217,10 +229,33 @@ fn paint_shadows(
     let id_at = |i: usize| [ids[i * 3], ids[i * 3 + 1], ids[i * 3 + 2]];
     // normals.png and `to_sun` are compared in Blender's axes.
     let sun = Vec3::new(to_sun.x, -to_sun.z, to_sun.y);
+    let neighbours = |i: usize| {
+        let x = i % width;
+        [
+            (x > 0).then(|| i - 1),
+            (x + 1 < width).then_some(i + 1),
+            i.checked_sub(width),
+            Some(i + width).filter(|&j| j < lit.len()),
+        ]
+        .into_iter()
+        .flatten()
+    };
+
+    // Measure away from outlines and shadow edges, where the painting has dark
+    // contours and may be a few pixels off.
+    let mut inner = vec![true; lit.len()];
+    for _ in 0..EDGE_SLACK {
+        let before = inner.clone();
+        for (i, keep) in inner.iter_mut().enumerate() {
+            let same = |j: usize| id_at(j) == id_at(i) && (lit[j] > 127) == (lit[i] > 127);
+            *keep &= neighbours(i).all(|j| before[j] && same(j));
+        }
+    }
+
     let mut objects: HashMap<[u8; 3], Samples> = HashMap::new();
     for i in 0..lit.len() {
         let id = id_at(i);
-        if id == [0; 3] {
+        if id == [0; 3] || !inner[i] {
             continue;
         }
         let axis = |k: usize| normals[i * 3 + k] as f32 / 127.5 - 1.0;
@@ -267,11 +302,7 @@ fn paint_shadows(
     for _ in 0..EDGE_SLACK {
         let before = reach.clone();
         for (i, reached) in reach.iter_mut().enumerate() {
-            let from = |j: usize| before[j] && id_at(j) == id_at(i);
-            *reached |= (i % width > 0 && from(i - 1))
-                || (i % width + 1 < width && from(i + 1))
-                || (i >= width && from(i - width))
-                || (i + width < before.len() && from(i + width));
+            *reached |= neighbours(i).any(|j| before[j] && id_at(j) == id_at(i));
         }
     }
 
@@ -349,7 +380,7 @@ pub fn load_room(passes: &Path, painting: &Path) -> Result<Room, String> {
         .collect();
 
     let mut painting = sized(painting)?.into_rgba8().into_raw();
-    painting.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    flatten(&mut painting);
     let ids = sized(&passes.join("ids.png"))?.into_rgb8().into_raw();
     let normals = sized(&passes.join("normals.png"))?.into_rgb8().into_raw();
     let lit = sized(&passes.join("shadow.png"))?.into_luma8().into_raw();
@@ -431,10 +462,11 @@ mod tests {
     #[test]
     fn shadows_use_the_painted_shadow_colour_of_each_object() {
         // Object A: lit and cast-shadow paint, and a side turned away from the
-        // sun that must be ignored. Object B: no shadow to measure.
+        // sun that must be ignored. Object B: no shadow to measure. Object C:
+        // many shaded pixels, but only as thin black lines like a contour.
         let n = 300;
         let (up, away) = ([128, 128, 255], [128, 128, 0]);
-        let (a, b) = ([255, 0, 0], [0, 255, 0]);
+        let (a, b, c) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
         type Pixel = ([u8; 3], [u8; 3], [u8; 3], u8); // paint, id, normal, lit
         let mut px: Vec<Pixel> = Vec::new();
         px.extend(vec![([200, 100, 50], a, up, 255); n]);
@@ -442,6 +474,10 @@ mod tests {
         px.extend(vec![([0, 0, 0], a, away, 0); 4 * n]);
         px.push(([230, 160, 220], a, up, 255)); // a pale stroke on A
         px.push(([20, 4, 4], a, up, 255)); // a stroke darker than the shadow
+        for _ in 0..60 {
+            px.extend([([90, 90, 90], c, up, 255); 10]);
+            px.extend([([0, 0, 0], c, up, 0); 4]);
+        }
         px.extend(vec![([90, 90, 90], b, up, 255); n]);
         let painting: Vec<u8> = px
             .iter()
@@ -484,6 +520,17 @@ mod tests {
             texel(px.len() - 1)[0],
             to_srgb(grey.x),
             "B uses the average"
+        );
+        assert_eq!(texel(6 * n + 7)[0], to_srgb(grey.x), "C took its contours");
+    }
+
+    #[test]
+    fn transparent_paint_shows_black_and_not_what_is_under_it() {
+        let mut painting = vec![255, 255, 255, 0, 200, 100, 50, 255, 200, 100, 50, 128];
+        flatten(&mut painting);
+        assert_eq!(
+            painting,
+            [0, 0, 0, 255, 200, 100, 50, 255, 100, 50, 25, 255]
         );
     }
 

@@ -14,7 +14,8 @@ use crate::shadow::{ShadowPass, ShadowUniforms};
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const SAMPLES: u32 = 4;
 
-/// Half the width of the area the figure's own shadow map covers, in metres.
+/// Half the width of the area around the figure that the shadow maps cover, in
+/// metres. Only what lies between the figure and the sun matters.
 const FIGURE_REACH: f32 = 1.3;
 
 #[repr(C)]
@@ -23,8 +24,7 @@ struct RoomUniforms {
     view_proj: [[f32; 4]; 4],
     inverse_view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
-    figure_light: [[f32; 4]; 4],
-    room_light: [[f32; 4]; 4],
+    light: [[f32; 4]; 4],
     to_sun: [f32; 4],
     eye: [f32; 4],
     forward: [f32; 4],
@@ -60,20 +60,20 @@ pub struct RoomRenderer {
     blockout: GpuMesh,
     camera: octo_asset::room::RoomCamera,
     to_sun: Vec3,
-    room_light: Mat4,
     light_distance: f32,
     shade: Vec3,
 }
 
-/// World to clip space for the sun, covering a sphere around `centre`.
-fn light_matrix(to_sun: Vec3, centre: Vec3, reach: f32, distance: f32) -> Mat4 {
+/// World to clip space for the sun, covering the area around `centre`.
+fn light_matrix(to_sun: Vec3, centre: Vec3, distance: f32) -> Mat4 {
     let up = if to_sun.y.abs() > 0.99 {
         Vec3::X
     } else {
         Vec3::Y
     };
     let view = Mat4::look_at_rh(centre + to_sun * distance, centre, up);
-    Mat4::orthographic_rh(-reach, reach, -reach, reach, 0.0, 2.0 * distance) * view
+    let r = FIGURE_REACH;
+    Mat4::orthographic_rh(-r, r, -r, r, 0.0, 2.0 * distance) * view
 }
 
 impl RoomRenderer {
@@ -102,12 +102,12 @@ impl RoomRenderer {
             low = low.min(*v);
             high = high.max(*v);
         }
-        let reach = ((high - low).length() / 2.0).max(FIGURE_REACH);
-        let light_distance = 2.0 * reach;
-        let room_light = light_matrix(room.to_sun, (low + high) / 2.0, reach, light_distance);
+        // Far enough back to have the whole room in front of the light.
+        let light_distance = (high - low).length().max(2.0 * FIGURE_REACH);
 
-        let figure_shadow = ShadowPass::new(device);
-        let room_shadow = ShadowPass::new(device);
+        let figure_shadow = ShadowPass::new(device, Some(wgpu::Face::Back));
+        // Walls are often single planes, and block the sun from both sides.
+        let room_shadow = ShadowPass::new(device, None);
         let blockout = GpuMesh::from_model(device, &room.blockout);
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
@@ -285,7 +285,6 @@ impl RoomRenderer {
             blockout,
             camera: room.camera,
             to_sun: room.to_sun,
-            room_light,
             light_distance,
             // Paint shadows are close to black in some channels. Keep some of
             // their colour, but leave the figure readable.
@@ -303,20 +302,15 @@ impl RoomRenderer {
     ) {
         let at = pose.copied().unwrap_or_default();
         let model = Mat4::from_translation(at.position) * Mat4::from_rotation_y(at.heading);
-        let figure_light = light_matrix(
-            self.to_sun,
-            at.position + Vec3::Y * 0.9,
-            FIGURE_REACH,
-            self.light_distance,
-        );
+        let centre = at.position + Vec3::Y * 0.9;
+        let light = light_matrix(self.to_sun, centre, self.light_distance);
         let eye = self.camera.eye;
         let orthographic = if self.camera.orthographic { 1.0 } else { 0.0 };
         let uniforms = RoomUniforms {
             view_proj: self.camera.view_proj.to_cols_array_2d(),
             inverse_view_proj: self.camera.view_proj.inverse().to_cols_array_2d(),
             model: model.to_cols_array_2d(),
-            figure_light: figure_light.to_cols_array_2d(),
-            room_light: self.room_light.to_cols_array_2d(),
+            light: light.to_cols_array_2d(),
             to_sun: self.to_sun.extend(0.0).into(),
             eye: eye.extend(orthographic).into(),
             forward: self.camera.forward.extend(0.0).into(),
@@ -329,15 +323,14 @@ impl RoomRenderer {
             GpuMesh::from_buffers(device, &vertices, &indices)
         });
         let meshes: Vec<&GpuMesh> = mesh.iter().collect();
-        let shadow = |light: Mat4, model: Mat4| ShadowUniforms {
+        let shadow = |model: Mat4| ShadowUniforms {
             light_view_proj: light.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
         };
         self.figure_shadow
-            .render(encoder, queue, &shadow(figure_light, model), &meshes);
-        let room = shadow(self.room_light, Mat4::IDENTITY);
+            .render(encoder, queue, &shadow(model), &meshes);
         self.room_shadow
-            .render(encoder, queue, &room, &[&self.blockout]);
+            .render(encoder, queue, &shadow(Mat4::IDENTITY), &[&self.blockout]);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Room Pass"),
@@ -560,7 +553,7 @@ fn fit(picture: (u32, u32), window: (u32, u32)) -> (f32, f32, f32, f32) {
 mod tests {
     use super::*;
     use octo_asset::room::RoomCamera;
-    use octo_core::Model;
+    use octo_core::{FaceVertex, Model};
 
     const SIZE: u32 = 128;
     const PAINT: [u8; 4] = [200, 120, 80, 255];
@@ -668,6 +661,36 @@ mod tests {
             .any(|(a, b)| b.abs_diff(*a) > 1);
         assert!(!off, "shadow colour {shadow:?}");
         assert_eq!(find(&shaded), None, "darkened paint that has no sun");
+    }
+
+    #[test]
+    fn a_single_sided_wall_shades_the_figure_from_both_sides() {
+        let brightness = |corners: &[usize]| {
+            let mut room = room(false, false);
+            // A 6 x 6 m wall 2 m in front of the figure, towards the sun.
+            room.blockout.vertices = [(-3.0, -2.0), (3.0, -2.0), (3.0, 4.0), (-3.0, 4.0)]
+                .map(|(x, y)| Vec3::new(x, y, 2.0))
+                .to_vec();
+            let at = |&v: &usize| FaceVertex {
+                v,
+                vt: None,
+                vn: None,
+            };
+            room.blockout.faces = corners
+                .chunks_exact(3)
+                .map(|t| [at(&t[0]), at(&t[1]), at(&t[2])])
+                .collect();
+            let figure = changed(&room, Some(&FigurePose::default()))?;
+            let sum: u32 = figure.iter().flat_map(|p| p.2).map(u32::from).sum();
+            Some(sum as f32 / figure.len() as f32)
+        };
+        let Some(open) = brightness(&[]) else {
+            return;
+        };
+        let front = brightness(&[0, 1, 2, 0, 2, 3]).unwrap();
+        let back = brightness(&[0, 2, 1, 0, 3, 2]).unwrap();
+        assert!(front < 0.8 * open, "facing the sun: {front} of {open}");
+        assert!(back < 0.8 * open, "facing the figure: {back} of {open}");
     }
 
     #[test]

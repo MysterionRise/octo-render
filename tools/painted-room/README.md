@@ -107,7 +107,7 @@ WASD or the arrow keys walk, and Esc quits. Without `--painting`, the viewer sho
 - **Hiding:** the painting is drawn with the depths from `depth.png`, so painted objects hide the figure through the ordinary depth test. The room without a figure is the painting, unchanged.
 - **Shadow on the painting:** where the figure blocks the sun, the paint changes to the colour the painter used for shadows on the same object. Paint that is already in shadow stays as it is. The colours are measured from the painting with `shadow.png` and `ids.png`.
 - **Light on the figure:** the sun comes from `scene.json`, and `blockout.obj` casts the room's shadows onto the figure.
-- **Walking:** `blockout.obj` also says where the floor is and what is in the way. The floor is the level with the most upward-facing area, and stairs or slopes are not supported.
+- **Walking:** `blockout.obj` also says where the floor is and what is in the way. The floor is the level with the most upward-facing area below a perspective camera, or at any height for an orthographic one. Stairs and slopes are not supported. In a room more than 50 m across, the figure stays within 25 m of the point the camera looks at.
 
 The figure is a stand-in made of rounded limbs. It has no textures or animation files.
 

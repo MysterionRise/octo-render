@@ -23,7 +23,8 @@ pub struct ShadowPass {
 }
 
 impl ShadowPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `cull` is `None` for meshes that may have single-sided surfaces.
+    pub fn new(device: &wgpu::Device, cull: Option<wgpu::Face>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Shadow Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/shadow.wgsl").into()),
@@ -83,7 +84,7 @@ impl ShadowPass {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: cull,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,

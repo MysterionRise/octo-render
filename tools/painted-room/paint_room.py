@@ -168,7 +168,9 @@ def brushwork(passes, size, seed=7, soft=False):
     rng = np.random.default_rng(seed)
     c = np.asarray(Image.open(f"{passes}/colour.png").convert("RGBA")).astype(np.float32) / 255
     ids = np.asarray(Image.open(f"{passes}/ids.png").convert("RGB"))
+    in_sun = np.asarray(Image.open(f"{passes}/shadow.png").convert("L")) > 127
     lum = c[..., :3] @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    room_lit = np.percentile(lum[in_sun], 95) if in_sun.any() else 0.0
     img = np.full(ids.shape, (15, 17, 32), dtype=np.float32)
     for code, name in json.load(open(f"{passes}/scene.json"))["ids"]["objects"].items():
         m = (ids == rgb(code)).all(-1)
@@ -208,7 +210,12 @@ def brushwork(passes, size, seed=7, soft=False):
                 )
             layer = layer.filter(ImageFilter.GaussianBlur(3)) if soft and big > 0.5 else layer
             layers.append(np.asarray(layer, dtype=np.float32)[m])
-        t = np.clip((lum[m] / np.percentile(lum[m], 95) - 0.42) / 0.5, 0, 1)[:, None]
+        # An object is lit where it is about as bright as its own brightest parts. One that the
+        # sun hardly reaches has no lit parts to compare with, so compare it with the room's.
+        lit_level = np.percentile(lum[m], 95)
+        if in_sun[m].mean() < 0.05:
+            lit_level = max(lit_level, room_lit)
+        t = np.clip((lum[m] / lit_level - 0.42) / 0.5, 0, 1)[:, None]
         img[m] = layers[1] + (layers[0] - layers[1]) * t
     flat = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
     return pad(flat.resize(out, Image.LANCZOS), padded, off)
@@ -263,7 +270,9 @@ def paint(passes, jobs_path, out_dir):
         with torch.no_grad():
             for p in missing:
                 e = enc.encode_prompt(prompt=p, do_classifier_free_guidance=False, device=device)[0]
-                torch.save([x.cpu() for x in e], key(p))
+                # Under its final name only once complete, so a stopped run leaves nothing broken.
+                torch.save([x.cpu() for x in e], key(p) + ".part")
+                os.replace(key(p) + ".part", key(p))
         del enc
         free_memory(torch)
     for p in prompts:

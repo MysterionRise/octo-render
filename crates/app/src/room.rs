@@ -10,7 +10,7 @@ use glam::{Vec2, Vec3};
 use octo_asset::room::{load_room, Room, RoomCamera};
 use octo_gpu::GpuContext;
 use octo_renderer::walk::WalkMap;
-use octo_renderer::{figure::CYCLE, room::FigurePose};
+use octo_renderer::{figure, room::FigurePose};
 use octo_renderer::{PresentPass, RoomRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -34,7 +34,6 @@ Room options:
 
 Keys: WASD or the arrow keys walk, Esc quits.";
 
-const RADIUS: f32 = 0.24;
 const HEIGHT: f32 = 1.75;
 const SPEED: f32 = 1.4; // metres per second
 const TURN: f32 = 10.0; // radians per second
@@ -103,7 +102,7 @@ struct Walker {
 
 impl Walker {
     fn new(room: &Room, at: Option<Vec2>, facing: Option<f32>) -> Result<Self, String> {
-        let map = WalkMap::new(&room.blockout, RADIUS, HEIGHT);
+        let map = WalkMap::new(&room.blockout, &room.camera, figure::HALF_WIDTH, HEIGHT);
         let wanted = at.unwrap_or(Vec2::ZERO);
         let start = map
             .nearest_free(wanted)
@@ -142,7 +141,7 @@ impl Walker {
         let walking = moved > SPEED * dt * 0.2;
         let ease = if walking { 6.0 * dt } else { -6.0 * dt };
         self.stride = (self.stride + ease).clamp(0.0, 1.0);
-        self.phase = (self.phase + moved / CYCLE * TAU) % TAU;
+        self.phase = (self.phase + moved / figure::CYCLE * TAU) % TAU;
         before != (self.at, self.heading, self.stride)
     }
 
@@ -309,6 +308,10 @@ impl RoomApp {
             }
             Err(e) => {
                 log::error!("Surface error: {e:?}");
+                // A missed frame. Nothing else would ask for the next one.
+                if e == wgpu::SurfaceError::Timeout {
+                    view.window.request_redraw();
+                }
                 return;
             }
         };

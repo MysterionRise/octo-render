@@ -6,8 +6,7 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     inverse_view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
-    figure_light: mat4x4<f32>, // world to the shadow map that holds the figure
-    room_light: mat4x4<f32>,   // world to the shadow map that holds the room
+    light: mat4x4<f32>, // world to both shadow maps
     to_sun: vec4<f32>,
     eye: vec4<f32>,            // w: 1 for an orthographic camera
     forward: vec4<f32>,
@@ -23,8 +22,8 @@ struct Uniforms {
 @group(0) @binding(6) var shadow_sampler: sampler_comparison;
 
 // Share of the sun that reaches `world`: 1 lit, 0 blocked. 3x3 filter.
-fn sunlight(map: texture_depth_2d, light: mat4x4<f32>, world: vec3<f32>) -> f32 {
-    let p = light * vec4<f32>(world, 1.0);
+fn sunlight(map: texture_depth_2d, world: vec3<f32>) -> f32 {
+    let p = u.light * vec4<f32>(world, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
         return 1.0;
@@ -66,7 +65,7 @@ fn fs_backdrop(@builtin(position) position: vec4<f32>) -> Backdrop {
         let ndc = vec2<f32>(position.x / size.x * 2.0 - 1.0, 1.0 - position.y / size.y * 2.0);
         let p = u.inverse_view_proj * vec4<f32>(ndc, depth, 1.0);
         let world = p.xyz / p.w + u.to_sun.xyz * 0.01;
-        let blocked = 1.0 - sunlight(figure_shadow, u.figure_light, world);
+        let blocked = 1.0 - sunlight(figure_shadow, world);
         color = mix(color, shade.rgb, blocked);
     }
     return Backdrop(vec4<f32>(color, 1.0), depth);
@@ -136,8 +135,8 @@ fn fs_figure(in: FigureVertex) -> @location(0) vec4<f32> {
     // Brush marks run down the body and break up the edge of the light.
     let fine = noise(in.local * vec3<f32>(70.0, 11.0, 70.0));
     let broad = noise(in.local * vec3<f32>(24.0, 5.0, 24.0) + 7.0);
-    let from_room = sunlight(room_shadow, u.room_light, in.world + normal * 0.03);
-    let from_figure = sunlight(figure_shadow, u.figure_light, in.world + normal * 0.02);
+    let from_room = sunlight(room_shadow, in.world + normal * 0.03);
+    let from_figure = sunlight(figure_shadow, in.world + normal * 0.02);
     let facing_sun = dot(normal, u.to_sun.xyz) + (fine - 0.5) * 0.35 + (broad - 0.5) * 0.35;
     let form = smoothstep(0.05, 0.95, facing_sun);
     let sun = min(from_room, from_figure);
