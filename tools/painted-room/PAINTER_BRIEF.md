@@ -42,12 +42,13 @@ The commissioner's reference board sets the style. Unless it says otherwise: a l
 
 The commissioner runs a script that draws the outlines over your painting in magenta and scores how well they line up. If some part has drifted, you get that overlay image back, with the places to fix marked.
 
-## To agree before starting
+## Agreed for this room
 
-The commissioner fills these in:
-
-- Canvas size: 1920 x 1080 or 3840 x 2160
-- Deadline:
-- Number of revision rounds:
-- Rights and licence for use in the game:
-- Reference board:
+- **Painter:** an image model run locally, guided by the room's depth and outline images.
+- **Canvas size:** 1920 x 1080.
+- **Deadline:** no fixed date.
+- **Revision rounds:** 2 after the first version. The first fixes outlines that drifted; the second is for style and colour.
+- **Rights:** the licences of the model and of every add-on must allow commercial use of the images, including in a public repository, a portfolio and a game that is sold. Models for non-commercial use only are ruled out.
+- **Style:** Expressionist, in place of the default above. Bold, visible strokes and strong, unnatural colour, with object edges kept crisp enough to follow the outlines.
+- **Reference board:** public-domain paintings, for mood, colour and brushwork only: Vincent van Gogh, *The Night Café* (1888) and *Bedroom in Arles* (1888); Edvard Munch, *Death in the Sickroom* (1893); Egon Schiele, *Schiele's Room in Neulengbach* (1911). Don't put game titles, game screenshots or living artists' names in the prompt.
+- **Layers:** a flat PNG is enough, because an image model doesn't paint in layers. Keep the model name and version, the prompt, the seed and the settings with the image, so it can be made again.

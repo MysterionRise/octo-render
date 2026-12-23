@@ -25,6 +25,7 @@ output.tga
 
 # Painted-room kit: the bpy environment and exported passes
 .venv-bpy/
+.venv-paint/
 painted-room-out/
 room-passes/
 __pycache__/
