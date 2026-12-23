@@ -9,8 +9,8 @@ use std::time::Instant;
 use glam::{Vec2, Vec3};
 use octo_asset::room::{load_room, Room, RoomCamera};
 use octo_gpu::GpuContext;
-use octo_renderer::room::FigurePose;
 use octo_renderer::walk::WalkMap;
+use octo_renderer::{figure::CYCLE, room::FigurePose};
 use octo_renderer::{PresentPass, RoomRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -38,7 +38,6 @@ const RADIUS: f32 = 0.24;
 const HEIGHT: f32 = 1.75;
 const SPEED: f32 = 1.4; // metres per second
 const TURN: f32 = 10.0; // radians per second
-const CYCLE: f32 = 1.45; // metres walked in two steps
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
