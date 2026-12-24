@@ -3,6 +3,7 @@ pub mod camera;
 pub mod figure;
 pub mod forward;
 pub mod framebuffer;
+pub mod gait;
 pub mod mesh;
 pub mod room;
 pub mod shadow;

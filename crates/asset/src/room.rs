@@ -2,9 +2,9 @@
 //! exports (`tools/painted-room`). World space here is Y up, in metres.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use octo_core::Model;
 use serde::Deserialize;
 
@@ -21,6 +21,13 @@ const MAX_SIZE: u32 = 8192;
 
 /// How far a painted shadow's edge may be from the real one, in pixels.
 const EDGE_SLACK: usize = 3;
+
+/// Most light layers a room can have; the shader has room for this many.
+pub const MAX_LAYERS: usize = 8;
+
+/// Most lamps a room can have, over all its layers.
+pub const MAX_LAMPS: usize = 8;
+pub const MAX_WEATHER: usize = 3;
 
 /// The fixed camera the room was exported from.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +71,195 @@ pub struct Room {
     pub camera: RoomCamera,
     pub to_sun: Vec3,
     pub blockout: Model,
+    /// The room's lights one by one, for a painting made under even light.
+    /// Empty when the light is painted in.
+    pub layers: Vec<LightLayer>,
+    /// Settings of those lights; at least one if there are any layers.
+    pub moods: Vec<Mood>,
+    pub title: String,
+    pub doors: Vec<Door>,
+    /// The space between the walls, floor and (missing) ceiling, if known.
+    pub inside: Option<Space>,
+    pub weather: Vec<Weather>,
+}
+
+/// An upright box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    pub low: Vec3,
+    pub high: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Falling {
+    Rain,
+    Snow,
+    /// Single drops from a leak, when it rains.
+    Drip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Weather {
+    pub falling: Falling,
+    pub space: Space,
+}
+
+/// What is in the air, each from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Air {
+    /// Makes the light itself visible.
+    pub haze: f32,
+    /// Specks that show where the sun shines.
+    pub dust: f32,
+    pub rain: f32,
+    pub snow: f32,
+}
+
+impl Air {
+    pub fn lerp(self, to: Air, t: f32) -> Air {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Air {
+            haze: mix(self.haze, to.haze),
+            dust: mix(self.dust, to.dust),
+            rain: mix(self.rain, to.rain),
+            snow: mix(self.snow, to.snow),
+        }
+    }
+
+    /// Whether anything moves in it.
+    pub fn is_clear(&self) -> bool {
+        *self == Air::default()
+    }
+}
+
+/// A line on the floor that leads to another room.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Door {
+    /// The other room's folder.
+    pub to: PathBuf,
+    /// The middle of the line, and the way out, as x and z.
+    pub at: Vec2,
+    pub out: Vec2,
+    pub width: f32,
+}
+
+impl Door {
+    /// Whether a step from `from` to `to` goes out through this door.
+    pub fn crossed(&self, from: Vec2, to: Vec2) -> bool {
+        let side = |p: Vec2| (p - self.at).dot(self.out);
+        let along = (to - self.at).perp_dot(self.out).abs();
+        side(from) <= 0.0 && side(to) > 0.0 && along <= self.width / 2.0
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RoomFile {
+    title: String,
+    doors: Vec<DoorEntry>,
+    inside: Option<SpaceEntry>,
+    weather: Vec<WeatherEntry>,
+}
+
+#[derive(Deserialize)]
+struct SpaceEntry {
+    low: [f32; 3],
+    high: [f32; 3],
+}
+
+impl SpaceEntry {
+    fn build(&self) -> Result<Space, String> {
+        let (a, b) = (y_up(self.low), y_up(self.high));
+        if !(a.is_finite() && b.is_finite()) {
+            return Err("a space has no size".into());
+        }
+        Ok(Space {
+            low: a.min(b),
+            high: a.max(b),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WeatherEntry {
+    falls: Falling,
+    #[serde(flatten)]
+    space: SpaceEntry,
+}
+
+#[derive(Deserialize)]
+struct DoorEntry {
+    to: String,
+    at: [f32; 2],
+    out: [f32; 2],
+    width: f32,
+}
+
+/// What one light, or a group of them, adds to the room. 1.0 is as bright as
+/// the even light that the painting shows.
+#[derive(Clone, Debug)]
+pub struct LightLayer {
+    pub name: String,
+    /// Linear RGBA per pixel, where 65535 stands for `peak`.
+    pub pixels: Vec<u16>,
+    pub peak: f32,
+    /// The average over the room, for the light that comes from all around.
+    pub mean: Vec3,
+    /// How unsteadily it burns, as a share of its brightness.
+    pub flicker: f32,
+    /// Light on a surface that faces the sun, if this layer is the sun.
+    pub sun: Option<Vec3>,
+    pub lamps: Vec<Lamp>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Lamp {
+    pub at: Vec3,
+    /// Light on a surface that faces the lamp from 1 m away.
+    pub strength: Vec3,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mood {
+    pub name: String,
+    /// How strong each layer is, in the order of `Room::layers`.
+    pub weights: Vec<Vec3>,
+    pub air: Air,
+}
+
+#[derive(Deserialize)]
+struct LightsFile {
+    layers: Vec<LayerEntry>,
+    #[serde(default)]
+    moods: Vec<MoodEntry>,
+}
+
+#[derive(Deserialize)]
+struct LayerEntry {
+    name: String,
+    file: String,
+    peak: f32,
+    #[serde(default)]
+    flicker: f32,
+    sun: Option<[f32; 3]>,
+    #[serde(default)]
+    lamps: Vec<LampEntry>,
+}
+
+#[derive(Deserialize)]
+struct LampEntry {
+    at: [f32; 3],
+    strength: [f32; 3],
+}
+
+#[derive(Deserialize)]
+struct MoodEntry {
+    name: String,
+    weights: HashMap<String, [f32; 3]>,
+    #[serde(default)]
+    air: Air,
 }
 
 #[derive(Deserialize)]
@@ -325,8 +521,153 @@ fn paint_shadows(
     (out, average)
 }
 
+/// Read `lights.json`, using `open` to read the picture of each layer.
+fn load_lights(
+    text: &str,
+    open: impl Fn(&str) -> Result<image::DynamicImage, String>,
+) -> Result<(Vec<LightLayer>, Vec<Mood>), String> {
+    let file: LightsFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let lamps: usize = file.layers.iter().map(|l| l.lamps.len()).sum();
+    if file.layers.len() > MAX_LAYERS || lamps > MAX_LAMPS {
+        return Err(format!(
+            "{} light layers with {lamps} lamps; at most {MAX_LAYERS} and {MAX_LAMPS} are supported",
+            file.layers.len()
+        ));
+    }
+    let light = |v: [f32; 3], what: &str| {
+        let fine = v.iter().all(|c| c.is_finite() && *c >= 0.0);
+        fine.then(|| Vec3::from_array(v))
+            .ok_or_else(|| format!("{what} has a negative or infinite brightness"))
+    };
+    let mut layers = Vec::new();
+    for entry in &file.layers {
+        let name = &entry.name;
+        if !(entry.peak.is_finite() && entry.peak >= 0.0 && entry.flicker.is_finite()) {
+            return Err(format!("light layer '{name}' has a bad peak or flicker"));
+        }
+        let pixels = open(&entry.file)?.into_rgba16().into_raw();
+        let (mut sum, mut count) = (glam::DVec3::ZERO, 0.0);
+        for p in pixels.chunks_exact(4).filter(|p| p[0] | p[1] | p[2] > 0) {
+            sum += glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+            count += 1.0;
+        }
+        let lamps = entry.lamps.iter().map(|lamp| {
+            Ok(Lamp {
+                at: y_up(lamp.at),
+                strength: light(lamp.strength, name)?,
+            })
+        });
+        layers.push(LightLayer {
+            name: name.clone(),
+            pixels,
+            peak: entry.peak,
+            mean: (sum / f64::max(count, 1.0) / 65535.0).as_vec3() * entry.peak,
+            flicker: entry.flicker,
+            sun: entry.sun.map(|v| light(v, name)).transpose()?,
+            lamps: lamps.collect::<Result<_, String>>()?,
+        });
+    }
+    let mut moods = Vec::new();
+    for mood in &file.moods {
+        if let Some(unknown) = mood
+            .weights
+            .keys()
+            .find(|k| layers.iter().all(|l| l.name != **k))
+        {
+            return Err(format!(
+                "mood '{}' sets an unknown light layer '{unknown}'",
+                mood.name
+            ));
+        }
+        let weight = |layer: &LightLayer| match mood.weights.get(&layer.name) {
+            Some(&v) => light(v, &mood.name),
+            None => Ok(Vec3::ONE),
+        };
+        moods.push(Mood {
+            name: mood.name.clone(),
+            weights: layers.iter().map(weight).collect::<Result<_, _>>()?,
+            air: mood.air,
+        });
+    }
+    if moods.is_empty() && !layers.is_empty() {
+        moods.push(Mood {
+            name: "As rendered".into(),
+            weights: vec![Vec3::ONE; layers.len()],
+            air: Air::default(),
+        });
+    }
+    Ok((layers, moods))
+}
+
+/// Where a room leads and what falls in it, from `room.json`.
+#[derive(Default)]
+struct Surroundings {
+    title: String,
+    doors: Vec<Door>,
+    inside: Option<Space>,
+    weather: Vec<Weather>,
+}
+
+/// Read `room.json`. `folder` is the room's own; the others are next to it.
+fn load_surroundings(text: &str, folder: &Path) -> Result<Surroundings, String> {
+    let file: RoomFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if file.weather.len() > MAX_WEATHER {
+        return Err(format!("more than {MAX_WEATHER} places with weather"));
+    }
+    let door = |entry: &DoorEntry| {
+        // Blender's +Y is -Z here.
+        let out = Vec2::new(entry.out[0], -entry.out[1]).try_normalize();
+        // Only a plain name: a room must not reach into other folders.
+        let plain = Path::new(&entry.to).file_name() == Some(entry.to.as_ref());
+        match (out, plain) {
+            (Some(out), true) => Ok(Door {
+                to: folder.with_file_name(&entry.to),
+                at: Vec2::new(entry.at[0], -entry.at[1]),
+                out,
+                width: entry.width,
+            }),
+            _ => Err(format!("the door to '{}' leads nowhere", entry.to)),
+        }
+    };
+    let weather = |entry: &WeatherEntry| {
+        Ok(Weather {
+            falling: entry.falls,
+            space: entry.space.build()?,
+        })
+    };
+    Ok(Surroundings {
+        doors: file.doors.iter().map(door).collect::<Result<_, _>>()?,
+        inside: file.inside.map(|s| s.build()).transpose()?,
+        weather: file
+            .weather
+            .iter()
+            .map(weather)
+            .collect::<Result<_, String>>()?,
+        title: file.title,
+    })
+}
+
+/// Load a painting of the given size, as sRGB with alpha 255.
+pub fn load_painting(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let img = image::open(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    if (img.width(), img.height()) != (width, height) {
+        return Err(format!(
+            "'{}' is {}x{}, but the passes are {width}x{height}",
+            path.display(),
+            img.width(),
+            img.height()
+        ));
+    }
+    let mut painting = img.into_rgba8().into_raw();
+    flatten(&mut painting);
+    Ok(painting)
+}
+
 /// Load the passes in `passes` and the painting made over them.
-pub fn load_room(passes: &Path, painting: &Path) -> Result<Room, String> {
+///
+/// With `relight`, the painting is one made under even light, and the room's
+/// own light is loaded separately, to be added when drawing.
+pub fn load_room(passes: &Path, painting: &Path, relight: bool) -> Result<Room, String> {
     let open = |path: &Path| {
         image::open(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))
     };
@@ -379,13 +720,35 @@ pub fn load_room(passes: &Path, painting: &Path) -> Result<Room, String> {
         })
         .collect();
 
-    let mut painting = sized(painting)?.into_rgba8().into_raw();
-    flatten(&mut painting);
+    let painting = load_painting(painting, width, height)?;
     let ids = sized(&passes.join("ids.png"))?.into_rgb8().into_raw();
     let normals = sized(&passes.join("normals.png"))?.into_rgb8().into_raw();
     let lit = sized(&passes.join("shadow.png"))?.into_luma8().into_raw();
-    let (shadowed, shadow_tint) =
-        paint_shadows(&painting, &ids, &normals, &lit, width as usize, to_sun);
+    let (mut layers, mut moods) = (Vec::new(), Vec::new());
+    let (shadowed, shadow_tint) = if relight {
+        let path = passes.join("lights.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        (layers, moods) = load_lights(&text, |file| sized(&passes.join(file)))
+            .map_err(|e| format!("'{}': {e}", path.display()))?;
+        // The sun is a layer of its own here, so nothing has to be repainted.
+        (vec![0; painting.len()], Vec3::ONE)
+    } else {
+        paint_shadows(&painting, &ids, &normals, &lit, width as usize, to_sun)
+    };
+
+    let path = passes.join("room.json");
+    let surroundings = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let folder = passes
+                .canonicalize()
+                .map_err(|e| format!("cannot open '{}': {e}", passes.display()))?;
+            load_surroundings(&text, &folder).map_err(|e| format!("'{}': {e}", path.display()))?
+        }
+        // Rooms from export_passes.py stand alone and have no such file.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(format!("cannot read '{}': {e}", path.display())),
+    };
 
     let obj = passes.join("blockout.obj");
     let blockout = load_obj(&obj.to_string_lossy())
@@ -401,6 +764,12 @@ pub fn load_room(passes: &Path, painting: &Path) -> Result<Room, String> {
         camera,
         to_sun,
         blockout,
+        layers,
+        moods,
+        title: surroundings.title,
+        doors: surroundings.doors,
+        inside: surroundings.inside,
+        weather: surroundings.weather,
     })
 }
 
@@ -534,17 +903,118 @@ mod tests {
         );
     }
 
+    /// Every layer's picture is one lit and one black pixel.
+    fn lights(text: &str) -> Result<(Vec<LightLayer>, Vec<Mood>), String> {
+        load_lights(text, |_| {
+            let pixels = vec![65535, 32768, 0, 65535, 0, 0, 0, 65535];
+            let picture = image::ImageBuffer::from_raw(2, 1, pixels).unwrap();
+            Ok(image::DynamicImage::ImageRgba16(picture))
+        })
+    }
+
+    #[test]
+    fn light_layers_come_with_their_lamps_and_moods() {
+        let text = r#"{"layers": [
+            {"name": "sun", "file": "a", "peak": 2.0, "sun": [3, 2, 1]},
+            {"name": "lamp", "file": "b", "peak": 1.0, "flicker": 0.1,
+             "lamps": [{"at": [1, 2, 3], "strength": [0.5, 0.4, 0.3]}]}],
+            "moods": [{"name": "Night", "weights": {"sun": [0, 0, 0.5]}, "air": {"rain": 0.5}}]}"#;
+        let (layers, moods) = lights(text).unwrap();
+        // Black pixels are outside the room and do not count.
+        assert!(layers[0].mean.distance(Vec3::new(2.0, 1.0, 0.0)) < 1e-3);
+        assert_eq!(layers[0].sun, Some(Vec3::new(3.0, 2.0, 1.0)));
+        assert_eq!(layers[1].lamps[0].at, Vec3::new(1.0, 3.0, -2.0));
+        assert_eq!(moods[0].weights, [Vec3::new(0.0, 0.0, 0.5), Vec3::ONE]);
+        assert_eq!((moods[0].air.rain, moods[0].air.snow), (0.5, 0.0));
+        assert!(lights(&text.replace("rain", "frogs")).is_err());
+
+        let plain = r#"{"layers": [{"name": "sky", "file": "a", "peak": 1.0}]}"#;
+        assert_eq!(lights(plain).unwrap().1[0].weights, [Vec3::ONE]);
+    }
+
+    #[test]
+    fn unusable_light_layers_are_errors() {
+        let layer = r#"{"name": "sky", "file": "a", "peak": 1.0}"#;
+        let lamp = r#"{"at": [0, 0, 0], "strength": [1, 1, 1]}"#;
+        let bad = [
+            r#"{"layers": 3}"#.to_string(),
+            format!(r#"{{"layers": [{}]}}"#, [layer; MAX_LAYERS + 1].join(",")),
+            format!(
+                r#"{{"layers": [{{"name": "l", "file": "a", "peak": 1.0, "lamps": [{}]}}]}}"#,
+                [lamp; MAX_LAMPS + 1].join(",")
+            ),
+            layer
+                .replace("1.0", "-1.0")
+                .replace('{', r#"{"layers": [{"#)
+                + "]}",
+            format!(
+                r#"{{"layers": [{layer}], "moods": [{{"name": "m", "weights": {{"sun": [1, 1, 1]}}}}]}}"#
+            ),
+            format!(
+                r#"{{"layers": [{layer}], "moods": [{{"name": "m", "weights": {{"sky": [-1, 1, 1]}}}}]}}"#
+            ),
+        ];
+        for text in bad {
+            assert!(lights(&text).is_err(), "accepted: {text}");
+        }
+    }
+
+    #[test]
+    fn doors_lead_to_neighbouring_rooms_and_one_way_out() {
+        let text = r#"{"title": "Lounge", "doors":
+            [{"to": "shop", "at": [2, 3], "out": [0, 2], "width": 1}]}"#;
+        let found = load_surroundings(text, Path::new("/house/lounge")).unwrap();
+        let doors = found.doors;
+        assert_eq!(found.title, "Lounge");
+        assert_eq!(doors[0].to, Path::new("/house/shop"));
+        let step = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            // In Blender's axes, like the file.
+            doors[0].crossed(Vec2::new(x0, -y0), Vec2::new(x1, -y1))
+        };
+        assert!(step(2.0, 2.99, 2.1, 3.01), "walking out");
+        assert!(!step(2.1, 3.01, 2.0, 2.99), "walking in");
+        assert!(!step(3.0, 2.99, 3.0, 3.01), "walking past the door");
+        assert!(!step(2.0, 3.01, 2.0, 3.02), "already outside");
+
+        for bad in ["../shop", "/shop", "..", ""] {
+            let text = text.replace("shop", bad);
+            let found = load_surroundings(&text, Path::new("/house/lounge"));
+            assert!(found.is_err(), "{bad}");
+        }
+        let nowhere = text.replace("[0, 2]", "[0, 0]");
+        assert!(load_surroundings(&nowhere, Path::new("/a")).is_err());
+    }
+
+    #[test]
+    fn weather_comes_with_upright_boxes() {
+        let text = r#"{"inside": {"low": [-3, -2, 0], "high": [3, 2, 2.9]}, "weather":
+            [{"falls": "rain", "low": [-3, 2, -1], "high": [3, 4, 2.9]}]}"#;
+        let read = |text: &str| load_surroundings(text, Path::new("/house/lounge"));
+        let found = read(text).unwrap();
+        let inside = found.inside.unwrap();
+        assert_eq!(inside.low, Vec3::new(-3.0, 0.0, -2.0));
+        assert_eq!(inside.high, Vec3::new(3.0, 2.9, 2.0));
+        assert_eq!(found.weather[0].falling, Falling::Rain);
+        assert_eq!(found.weather[0].space.low, Vec3::new(-3.0, -1.0, -4.0));
+
+        assert!(read(&text.replace("rain", "frogs")).is_err());
+        let one = r#"{"falls": "snow", "low": [0, 0, 0], "high": [1, 1, 1]}"#;
+        let many = [one; MAX_WEATHER + 1].join(",");
+        assert!(read(&format!(r#"{{"weather": [{many}]}}"#)).is_err());
+        assert!(read("{}").unwrap().weather.is_empty());
+    }
+
     #[test]
     fn a_missing_or_foreign_folder_is_an_error() {
         let dir = std::env::temp_dir().join(format!("octo-room-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let painting = dir.join("painting.png");
-        assert!(load_room(&dir, &painting)
+        assert!(load_room(&dir, &painting, false)
             .err()
             .unwrap()
             .contains("scene.json"));
         std::fs::write(dir.join("scene.json"), "{\"format\": \"other\"}").unwrap();
-        assert!(load_room(&dir, &painting).is_err());
+        assert!(load_room(&dir, &painting, false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
