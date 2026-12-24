@@ -43,6 +43,7 @@ import os
 import struct
 import sys
 import time
+import traceback
 import zlib
 
 import bpy
@@ -64,6 +65,16 @@ def script_args():
     if os.path.basename(sys.argv[0]).endswith(".py"):
         return sys.argv[1:]
     return []
+
+
+def run(main):
+    """Run a script's `main`. Blender ends with exit code 0 after an error in a
+    script, so say it here."""
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
 
 
 def parse_args(argv):
@@ -95,7 +106,15 @@ def parse_args(argv):
         metavar="PAINTING",
         help="compare a finished painting with the passes in --out; writes overlay.png",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--even",
+        action="store_true",
+        help="with --overlay: the painting should be evenly lit, without the sun's shadows",
+    )
+    args = parser.parse_args(argv)
+    if args.even and not args.overlay:
+        parser.error("--even only works with --overlay")
+    return args
 
 
 # --- PNG ----------------------------------------------------------------------
@@ -222,22 +241,29 @@ def add_cylinder(scene, name, centre, radius, height, mat, segments=32):
     return add_mesh(scene, name, vertices, faces, mat)
 
 
-def add_wall_with_doorway(scene, name, x_range, y_range, height, door_x, door_height, mat):
-    """A wall along X with a doorway cut through it, as one closed mesh.
+def add_wall(scene, name, along, across, height, openings, mat, axis="x"):
+    """A wall with rectangular holes cut through it, as one closed mesh.
+
+    The wall runs along X (or Y, with axis="y") over the range `along`, and is
+    as thick as the range `across`. Each opening is (from, to, bottom, top).
 
     Boxes butted together would look the same, but each one would get its own
     outline: guide lines, and pixels the overlay check scores, where the wall
     has no visible edge. Quads on a shared grid keep the mesh closed and safe
     for OBJ loaders that split polygons into fans.
     """
-    xs = (x_range[0], *door_x, x_range[1])
-    zs = (0.0, door_height, height)
-    vertices = [(x, y, z) for y in y_range for z in zs for x in xs]
+    us = sorted({*along, *(u for o in openings for u in o[:2])})
+    zs = sorted({0.0, height, *(z for o in openings for z in o[2:])})
+    vertices = [(u, t, z) for t in across for z in zs for u in us]
 
     def v(i, j, back):
-        return back * len(xs) * len(zs) + j * len(xs) + i
+        return back * len(us) * len(zs) + j * len(us) + i
 
-    cells = {(i, j) for i in range(3) for j in range(2)} - {(1, 0)}
+    def is_open(i, j):
+        u, z = (us[i] + us[i + 1]) / 2, (zs[j] + zs[j + 1]) / 2
+        return any(o[0] < u < o[1] and o[2] < z < o[3] for o in openings)
+
+    cells = {(i, j) for i in range(len(us) - 1) for j in range(len(zs) - 1) if not is_open(i, j)}
     faces = []
     for i, j in sorted(cells):
         corners = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
@@ -248,6 +274,10 @@ def add_wall_with_doorway(scene, name, x_range, y_range, height, door_x, door_he
             if neighbour not in cells:
                 a, b = corners[k], corners[(k + 1) % 4]
                 faces.append((v(*b, 0), v(*a, 0), v(*a, 1), v(*b, 1)))
+    if axis == "y":
+        # Swapping X and Y mirrors the wall, which turns its faces inside out.
+        vertices = [(t, u, z) for u, t, z in vertices]
+        faces = [tuple(reversed(f)) for f in faces]
     return add_mesh(scene, name, vertices, faces, mat)
 
 
@@ -267,7 +297,7 @@ def build_demo_room(scene):
 
     add_box(scene, "Floor", (0, 0, -0.05), (8, 8, 0.1), floor)
     # North wall (y = 4) with a 1.2 m doorway, 2.2 m high, between x = 0.5 and 1.7.
-    add_wall_with_doorway(scene, "WallNorth", (-4, 4), (4.0, 4.2), 3, (0.5, 1.7), 2.2, wall)
+    add_wall(scene, "WallNorth", (-4, 4), (4.0, 4.2), 3, [(0.5, 1.7, 0, 2.2)], wall)
     # West wall (x = -4).
     add_box(scene, "WallWest", (-4.1, 0.1, 1.5), (0.2, 8.2, 3), wall)
     # A pillar in the middle: the first 3D-character test hides behind it.
@@ -607,6 +637,10 @@ def export(args):
     if not hit.any():
         sys.exit("error: the camera sees no geometry")
 
+    # Written again last, so that an export that stops half-way cannot be used.
+    if os.path.exists(out("scene.json")):
+        os.remove(out("scene.json"))
+
     near, far = float(depth[hit].min()), float(depth[hit].max())
     span = max(far - near, 1e-6)
     depth16 = np.zeros(depth.shape, dtype=np.uint16)
@@ -759,7 +793,11 @@ def overlay(args):
     if score - chance < 0.15:
         print("verdict: edges too soft or too busy to confirm alignment; check overlay.png by eye")
         return False
-    if shade is not None and shade > 0.80:
+    if args.even:
+        if shade is not None and shade < 0.85:
+            print("verdict: outlines line up, but the sun's shadows are painted in")
+            return False
+    elif shade is not None and shade > 0.80:
         print("verdict: outlines line up, but floor shadows are missing or fall elsewhere")
         return False
     print("verdict: lines up")
@@ -775,4 +813,5 @@ def main():
         export(args)
 
 
-main()
+if __name__ == "__main__":
+    run(main)

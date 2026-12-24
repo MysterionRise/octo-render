@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use octo_asset::room::Room;
+use octo_asset::room::{Air, Falling, LightLayer, Room, Space, MAX_LAMPS, MAX_LAYERS, MAX_WEATHER};
 use octo_gpu::GpuTexture;
 use wgpu::util::DeviceExt;
 
@@ -19,6 +19,25 @@ const SAMPLES: u32 = 4;
 const FIGURE_REACH: f32 = 1.3;
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct LampUniforms {
+    at: [f32; 4],
+    strength: [f32; 4],
+}
+
+/// The weather, and dust.
+const MAX_FALLS: usize = MAX_WEATHER + 1;
+/// The most specks in one place, as in the shader.
+const PER_FALL: u32 = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct FallUniforms {
+    low: [f32; 4],
+    high: [f32; 4],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RoomUniforms {
     view_proj: [[f32; 4]; 4],
@@ -29,16 +48,92 @@ struct RoomUniforms {
     eye: [f32; 4],
     forward: [f32; 4],
     shade: [f32; 4],
+    feet: [f32; 4],
+    ambient: [f32; 4],
+    sun_light: [f32; 4],
+    counts: [u32; 4],
+    weights: [[f32; 4]; MAX_LAYERS],
+    lamps: [LampUniforms; MAX_LAMPS],
+    whole_light: [[f32; 4]; 4],
+    air_low: [f32; 4],
+    air_high: [f32; 4],
+    falls: [FallUniforms; MAX_FALLS],
 }
 
-/// Where the figure is and how it is posed.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FigurePose {
-    pub position: Vec3,
-    /// Turn around the vertical axis in radians; 0 faces +Z.
-    pub heading: f32,
-    pub phase: f32,
-    pub stride: f32,
+/// Specks that fall or float in a part of the room.
+struct Fall {
+    /// What falls; dust if it is none of the weather.
+    falling: Option<Falling>,
+    space: Space,
+    count: u32,
+}
+
+impl Fall {
+    fn new(falling: Option<Falling>, space: Space) -> Self {
+        let size = space.high - space.low;
+        // Specks per cubic metre.
+        let density = match falling {
+            Some(Falling::Rain) => 25.0,
+            Some(Falling::Snow) => 9.0,
+            Some(Falling::Drip) => 0.0,
+            None => 25.0,
+        };
+        let count = match falling {
+            Some(Falling::Drip) => 2, // the drop and its ring
+            _ => ((size.x * size.y * size.z * density) as u32).min(PER_FALL),
+        };
+        Fall {
+            falling,
+            space,
+            count,
+        }
+    }
+
+    fn amount(&self, air: &Air) -> f32 {
+        match self.falling {
+            Some(Falling::Rain | Falling::Drip) => air.rain,
+            Some(Falling::Snow) => air.snow,
+            None => air.dust,
+        }
+    }
+
+    /// The number that the shader knows it by.
+    fn code(&self) -> f32 {
+        match self.falling {
+            Some(Falling::Rain) => 0.0,
+            Some(Falling::Snow) => 1.0,
+            Some(Falling::Drip) => 2.0,
+            None => 3.0,
+        }
+    }
+}
+
+pub use crate::figure::FigurePose;
+
+/// What to draw in one frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    pub pose: Option<&'a FigurePose>,
+    /// How strong each light layer is; missing ones are 1.
+    pub weights: &'a [Vec3],
+    /// 1 shows the room and 0 is black, for going from room to room.
+    pub fade: f32,
+    /// Haze, dust and weather. They need light layers to be lit by.
+    pub air: Air,
+    /// Moves what is in the air, in seconds.
+    pub time: f32,
+}
+
+impl Default for Frame<'_> {
+    fn default() -> Self {
+        Frame {
+            pose: None,
+            weights: &[],
+            fade: 1.0,
+            air: Air::default(),
+            time: 0.0,
+        }
+    }
 }
 
 pub struct RoomRenderer {
@@ -47,32 +142,40 @@ pub struct RoomRenderer {
     /// The finished picture, the same size as the painting.
     pub picture: wgpu::Texture,
     pub picture_view: wgpu::TextureView,
+    painting: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     backdrop: wgpu::RenderPipeline,
     figure: wgpu::RenderPipeline,
+    specks: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     // One shadow map each, because a figure must shade the painting without
     // the room's own shadows, which are already painted in.
     figure_shadow: ShadowPass,
     room_shadow: ShadowPass,
+    whole_light: Mat4,
+    inside: Option<Space>,
+    falls: Vec<Fall>,
     blockout: GpuMesh,
     camera: octo_asset::room::RoomCamera,
     to_sun: Vec3,
     light_distance: f32,
     shade: Vec3,
+    /// The light layers, without their pictures.
+    layers: Vec<LightLayer>,
+    triangles: Vec<[Vec3; 3]>,
 }
 
-/// World to clip space for the sun, covering the area around `centre`.
-fn light_matrix(to_sun: Vec3, centre: Vec3, distance: f32) -> Mat4 {
+/// World to clip space for the sun, covering `reach` metres around `centre`.
+fn light_matrix(to_sun: Vec3, centre: Vec3, reach: f32, distance: f32) -> Mat4 {
     let up = if to_sun.y.abs() > 0.99 {
         Vec3::X
     } else {
         Vec3::Y
     };
     let view = Mat4::look_at_rh(centre + to_sun * distance, centre, up);
-    let r = FIGURE_REACH;
+    let r = reach;
     Mat4::orthographic_rh(-r, r, -r, r, 0.0, 2.0 * distance) * view
 }
 
@@ -110,6 +213,30 @@ impl RoomRenderer {
         let room_shadow = ShadowPass::new(device, None);
         let blockout = GpuMesh::from_model(device, &room.blockout);
 
+        // The sun and the room never move, so one shadow map of all of it is
+        // enough for the light in the air.
+        let whole_shadow = ShadowPass::new(device, None);
+        let reach = ((high - low).length() / 2.0).max(1.0);
+        let whole_light = if room.blockout.vertices.is_empty() {
+            Mat4::IDENTITY
+        } else {
+            light_matrix(room.to_sun, (low + high) / 2.0, reach, light_distance)
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let matrices = ShadowUniforms {
+            light_view_proj: whole_light.to_cols_array_2d(),
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+        };
+        whole_shadow.render(&mut encoder, queue, &matrices, &[&blockout]);
+        queue.submit([encoder.finish()]);
+
+        let mut falls: Vec<Fall> = room
+            .weather
+            .iter()
+            .map(|w| Fall::new(Some(w.falling), w.space))
+            .collect();
+        falls.extend(room.inside.map(|space| Fall::new(None, space)));
+
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Room Uniforms"),
             size: std::mem::size_of::<RoomUniforms>() as u64,
@@ -144,16 +271,36 @@ impl RoomRenderer {
                 texture(1, float),
                 texture(2, float),
                 texture(3, float),
-                texture(4, wgpu::TextureSampleType::Depth),
+                // The specks of dust look up in the vertex shader whether they
+                // are in the sun.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture(4, wgpu::TextureSampleType::Depth)
+                },
                 texture(5, wgpu::TextureSampleType::Depth),
                 wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..texture(8, wgpu::TextureSampleType::Depth)
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
         });
+        let light_layers = layer_texture(device, queue, (width, height), &room.layers);
         let views = [
             &painting.view,
             &depth,
@@ -178,6 +325,14 @@ impl RoomRenderer {
             binding: 6,
             resource: wgpu::BindingResource::Sampler(&figure_shadow.comparison_sampler),
         });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 8,
+            resource: wgpu::BindingResource::TextureView(&whole_shadow.depth_view),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(&light_layers),
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Room Bind Group"),
             layout: &layout,
@@ -193,7 +348,9 @@ impl RoomRenderer {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = |label, vertex, fragment, buffers: &[_], cull_mode, depth_compare| {
+        // What is blended over the picture does not hide anything behind it.
+        let pipeline = |label, vertex, fragment, buffers: &[_], cull_mode, depth_compare, blend| {
+            let strip = blend == Some(wgpu::BlendState::ALPHA_BLENDING);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -206,16 +363,25 @@ impl RoomRenderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(fragment),
-                    targets: &[Some(COLOR_FORMAT.into())],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
+                    topology: if strip {
+                        wgpu::PrimitiveTopology::TriangleStrip
+                    } else {
+                        wgpu::PrimitiveTopology::TriangleList
+                    },
                     cull_mode,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: Framebuffer::DEPTH_FORMAT,
-                    depth_write_enabled: true,
+                    depth_write_enabled: blend.is_none(),
                     depth_compare,
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -235,6 +401,7 @@ impl RoomRenderer {
             &[],
             None,
             wgpu::CompareFunction::Always,
+            None,
         );
         let figure = pipeline(
             "Room Figure",
@@ -243,6 +410,16 @@ impl RoomRenderer {
             &[Vertex::layout()],
             Some(wgpu::Face::Back),
             wgpu::CompareFunction::Less,
+            None,
+        );
+        let specks = pipeline(
+            "Room Specks",
+            "vs_speck",
+            "fs_speck",
+            &[],
+            None,
+            wgpu::CompareFunction::Less,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
         );
 
         let target = |label, format, sample_count, usage| {
@@ -274,14 +451,19 @@ impl RoomRenderer {
             height,
             picture_view: picture.create_view(&Default::default()),
             picture,
+            painting: painting.texture,
             color_view,
             depth_view,
             backdrop,
             figure,
+            specks,
             uniforms,
             bind_group,
             figure_shadow,
             room_shadow,
+            whole_light,
+            inside: room.inside,
+            falls,
             blockout,
             camera: room.camera,
             to_sun: room.to_sun,
@@ -289,23 +471,106 @@ impl RoomRenderer {
             // Paint shadows are close to black in some channels. Keep some of
             // their colour, but leave the figure readable.
             shade: room.shadow_tint.min(Vec3::splat(0.6)) * 0.5 + 0.12,
+            layers: room
+                .layers
+                .iter()
+                .map(|layer| LightLayer {
+                    pixels: Vec::new(),
+                    ..layer.clone()
+                })
+                .collect(),
+            triangles: room
+                .blockout
+                .faces
+                .iter()
+                .map(|f| f.map(|v| room.blockout.vertices[v.v]))
+                .collect(),
         }
     }
 
-    /// Draw one frame into `picture`. Without a figure it is the painting.
+    /// How much of the figure a lamp reaches past the room's walls and
+    /// furniture, from 0 to 1.
+    fn lamp_reaches(&self, feet: Vec3, lamp: Vec3) -> f32 {
+        let across = (lamp - feet).cross(Vec3::Y).normalize_or_zero() * 0.2;
+        let points = [0.35, 0.95, 1.55].map(|up| feet + Vec3::Y * up);
+        let points = points.iter().flat_map(|&p| [p - across, p, p + across]);
+        let open = points.filter(|&p| {
+            // Stop short of the lamp, which hangs in a shade or on a pole.
+            let ray = lamp - p;
+            let ray = ray * (1.0 - 0.2 / ray.length().max(0.2));
+            !self.triangles.iter().any(|t| crosses(p, ray, t))
+        });
+        open.count() as f32 / 9.0
+    }
+
+    /// Show another evenly lit painting of the same room, given like
+    /// `Room::painting`.
+    pub fn repaint(&self, queue: &wgpu::Queue, painting: &[u8]) {
+        queue.write_texture(
+            self.painting.as_image_copy(),
+            painting,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.width * 4),
+                rows_per_image: None,
+            },
+            self.painting.size(),
+        );
+    }
+
+    /// Draw one frame into `picture`. A default frame is the painting, under
+    /// all of the room's light layers.
     pub fn render(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        pose: Option<&FigurePose>,
+        frame: &Frame,
     ) {
+        let Frame { pose, weights, .. } = *frame;
         let at = pose.copied().unwrap_or_default();
         let model = Mat4::from_translation(at.position) * Mat4::from_rotation_y(at.heading);
         let centre = at.position + Vec3::Y * 0.9;
-        let light = light_matrix(self.to_sun, centre, self.light_distance);
+        let light = light_matrix(self.to_sun, centre, FIGURE_REACH, self.light_distance);
         let eye = self.camera.eye;
         let orthographic = if self.camera.orthographic { 1.0 } else { 0.0 };
+        let mut layer_weights = [[0.0; 4]; MAX_LAYERS];
+        let mut lamps = [LampUniforms::default(); MAX_LAMPS];
+        let (mut lamp_count, mut sun_layer) = (0, u32::MAX);
+        let (mut ambient, mut sun_light) = (Vec3::ZERO, Vec3::ZERO);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let weight = weights.get(i).copied().unwrap_or(Vec3::ONE);
+            layer_weights[i] = (weight * layer.peak / 65535.0).extend(0.0).into();
+            // The average includes what falls on surfaces directly from a lamp,
+            // which the figure gets from the lamp itself.
+            let share = if layer.lamps.is_empty() { 1.0 } else { 0.5 };
+            ambient += layer.mean * weight * share;
+            if let Some(sun) = layer.sun {
+                sun_layer = i as u32;
+                sun_light = sun * weight;
+            }
+            for lamp in &layer.lamps {
+                let seen = pose.map_or(0.0, |p| self.lamp_reaches(p.position, lamp.at));
+                lamps[lamp_count] = LampUniforms {
+                    at: lamp.at.extend(i as f32).into(),
+                    strength: (lamp.strength * weight).extend(seen).into(),
+                };
+                lamp_count += 1;
+            }
+        }
+        let present = if pose.is_some() { 1.0 } else { 0.0 };
+        let lit = !self.layers.is_empty();
+        let space = self.inside.filter(|_| lit).unwrap_or(Space {
+            low: Vec3::ZERO,
+            high: Vec3::ZERO,
+        });
+        let mut falls = [FallUniforms::default(); MAX_FALLS];
+        for (slot, fall) in falls.iter_mut().zip(&self.falls) {
+            *slot = FallUniforms {
+                low: fall.space.low.extend(fall.code()).into(),
+                high: fall.space.high.extend(fall.amount(&frame.air)).into(),
+            };
+        }
         let uniforms = RoomUniforms {
             view_proj: self.camera.view_proj.to_cols_array_2d(),
             inverse_view_proj: self.camera.view_proj.inverse().to_cols_array_2d(),
@@ -314,12 +579,22 @@ impl RoomRenderer {
             to_sun: self.to_sun.extend(0.0).into(),
             eye: eye.extend(orthographic).into(),
             forward: self.camera.forward.extend(0.0).into(),
-            shade: self.shade.extend(0.0).into(),
+            shade: self.shade.extend(frame.fade).into(),
+            feet: at.position.extend(present).into(),
+            ambient: ambient.extend(0.0).into(),
+            sun_light: sun_light.extend(0.0).into(),
+            counts: [self.layers.len() as u32, lamp_count as u32, sun_layer, 0],
+            weights: layer_weights,
+            lamps,
+            whole_light: self.whole_light.to_cols_array_2d(),
+            air_low: space.low.extend(frame.air.haze).into(),
+            air_high: space.high.extend(frame.time).into(),
+            falls,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
         let mesh = pose.map(|p| {
-            let (vertices, indices) = figure::build(p.phase, p.stride);
+            let (vertices, indices) = figure::build(p);
             GpuMesh::from_buffers(device, &vertices, &indices)
         });
         let meshes: Vec<&GpuMesh> = mesh.iter().collect();
@@ -362,6 +637,12 @@ impl RoomRenderer {
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         }
+        pass.set_pipeline(&self.specks);
+        for (first, fall) in (0..).step_by(PER_FALL as usize).zip(&self.falls) {
+            if lit && fall.count > 0 && fall.amount(&frame.air) > 0.0 {
+                pass.draw(0..4, first..first + fall.count);
+            }
+        }
     }
 
     /// Draw one frame and return it as sRGB RGBA rows, top row first.
@@ -369,10 +650,10 @@ impl RoomRenderer {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        pose: Option<&FigurePose>,
+        frame: &Frame,
     ) -> Vec<u8> {
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.render(device, queue, &mut encoder, pose);
+        self.render(device, queue, &mut encoder, frame);
         read_pixels(device, queue, encoder, &self.picture)
     }
 }
@@ -425,6 +706,58 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
         height,
         depth_or_array_layers: 1,
     }
+}
+
+/// Whether the line from `start` along `ray` meets a triangle, from any side.
+fn crosses(start: Vec3, ray: Vec3, [a, b, c]: &[Vec3; 3]) -> bool {
+    let (ab, ac) = (*b - *a, *c - *a);
+    let p = ray.cross(ac);
+    let det = ab.dot(p);
+    if det.abs() < 1e-9 {
+        return false;
+    }
+    let from = start - *a;
+    let q = from.cross(ab);
+    let (v, w, t) = (from.dot(p) / det, ray.dot(q) / det, ac.dot(q) / det);
+    v >= 0.0 && w >= 0.0 && v + w <= 1.0 && (0.0..=1.0).contains(&t)
+}
+
+/// The pictures of all light layers in one texture; a single empty one for a
+/// room whose light is painted in.
+fn layer_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: (u32, u32),
+    layers: &[LightLayer],
+) -> wgpu::TextureView {
+    let (width, height) = if layers.is_empty() { (1, 1) } else { size };
+    let mut data: Vec<u16> = layers.iter().flat_map(|l| &l.pixels).copied().collect();
+    if layers.is_empty() {
+        data = vec![0; 4];
+    }
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("Light Layers"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: layers.len().max(1) as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(&data),
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
 }
 
 fn data_texture(
@@ -558,6 +891,34 @@ mod tests {
     const SIZE: u32 = 128;
     const PAINT: [u8; 4] = [200, 120, 80, 255];
 
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let gpu = pollster::block_on(octo_gpu::headless());
+        if gpu.is_none() {
+            eprintln!("no GPU here: skipping");
+        }
+        gpu
+    }
+
+    /// Needs no GPU, unlike the tests that draw.
+    #[test]
+    fn the_shaders_are_valid() {
+        use wgpu::naga::{front::wgsl, valid};
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../shaders");
+        let mut count = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let module = wgsl::parse_str(&text)
+                .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.emit_to_string(&text)));
+            let (flags, extras) = (valid::ValidationFlags::all(), valid::Capabilities::empty());
+            if let Err(e) = valid::Validator::new(flags, extras).validate(&module) {
+                panic!("{}: {}", path.display(), e.emit_to_string(&text));
+            }
+            count += 1;
+        }
+        assert!(count >= 5, "only {count} shaders");
+    }
+
     /// Looks along -Z at a 4 x 4 m view of a wall 3 m behind the origin.
     /// With `slab`, the right half is hidden by something 2 m in front of it.
     fn room(slab: bool, in_sun: bool) -> Room {
@@ -593,17 +954,26 @@ mod tests {
                 normals: vec![],
                 faces: vec![],
             },
+            layers: vec![],
+            moods: vec![],
+            title: String::new(),
+            doors: vec![],
+            inside: None,
+            weather: vec![],
         }
     }
 
     /// Pixels that differ from the painting by more than rounding.
     fn changed(room: &Room, pose: Option<&FigurePose>) -> Option<Vec<(u32, u32, [u8; 3])>> {
-        let Some((device, queue)) = pollster::block_on(octo_gpu::headless()) else {
-            eprintln!("no GPU here: skipping");
-            return None;
-        };
-        let pixels =
-            RoomRenderer::new(&device, &queue, room).render_to_pixels(&device, &queue, pose);
+        let (device, queue) = gpu()?;
+        let pixels = RoomRenderer::new(&device, &queue, room).render_to_pixels(
+            &device,
+            &queue,
+            &Frame {
+                pose,
+                ..Default::default()
+            },
+        );
         let differs = |p: &[u8]| (0..3).any(|k| p[k].abs_diff(PAINT[k]) > 1);
         let at = |(i, p): (usize, &[u8])| (i as u32 % SIZE, i as u32 / SIZE, [p[0], p[1], p[2]]);
         Some(
@@ -620,6 +990,24 @@ mod tests {
     fn an_empty_room_is_exactly_the_painting() {
         if let Some(diff) = changed(&room(true, true), None) {
             assert!(diff.is_empty(), "{} pixels changed", diff.len());
+        }
+    }
+
+    #[test]
+    fn a_room_can_be_repainted() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let room = room(true, true);
+        let renderer = RoomRenderer::new(&device, &queue, &room);
+        let other: Vec<u8> = (0..SIZE * SIZE)
+            .flat_map(|i| [(i % 200) as u8, 90, 160, 255])
+            .collect();
+        for painting in [&other, &room.painting] {
+            renderer.repaint(&queue, painting);
+            let shown = renderer.render_to_pixels(&device, &queue, &Frame::default());
+            let far = |(a, b): (&u8, &u8)| a.abs_diff(*b) > 1;
+            assert!(!shown.iter().zip(painting).any(far));
         }
     }
 
@@ -693,9 +1081,497 @@ mod tests {
         assert!(back < 0.8 * open, "facing the figure: {back} of {open}");
     }
 
+    /// The open room with one light layer that gives every pixel light 1.0.
+    fn relit(lamp: Option<Vec3>, sun: Option<Vec3>) -> Room {
+        let mut room = room(false, false);
+        room.layers = vec![LightLayer {
+            name: "light".into(),
+            pixels: vec![65535; (SIZE * SIZE * 4) as usize],
+            peak: 1.0,
+            mean: Vec3::ONE,
+            flicker: 0.0,
+            sun,
+            lamps: lamp
+                .map(|at| octo_asset::room::Lamp {
+                    at,
+                    strength: Vec3::ONE,
+                })
+                .into_iter()
+                .collect(),
+        }];
+        room
+    }
+
+    /// The room's picture under one weight, as brightness per pixel in 0..1.
+    fn brightness(room: &Room, pose: Option<&FigurePose>, weight: f32) -> Option<Vec<f32>> {
+        let (device, queue) = gpu()?;
+        let renderer = RoomRenderer::new(&device, &queue, room);
+        let frame = Frame {
+            pose,
+            weights: &[Vec3::splat(weight)],
+            ..Default::default()
+        };
+        let pixels = renderer.render_to_pixels(&device, &queue, &frame);
+        let sum = |p: &[u8]| (p[0] as f32 + p[1] as f32 + p[2] as f32) / 765.0;
+        Some(pixels.chunks_exact(4).map(sum).collect())
+    }
+
+    #[test]
+    fn light_layers_brighten_and_darken_the_painting() {
+        let room = relit(None, None);
+        let Some(dark) = brightness(&room, None, 0.0) else {
+            return;
+        };
+        assert!(dark.iter().all(|&v| v == 0.0), "paint shows without light");
+        let levels = [0.1, 0.5, 1.0, 3.0].map(|w| brightness(&room, None, w).unwrap()[0]);
+        assert!(levels.windows(2).all(|w| w[0] < w[1]), "{levels:?}");
+        assert!(levels[3] < 1.0, "strong light burns the paint out");
+    }
+
+    #[test]
+    fn the_figure_keeps_a_lamps_light_from_the_wall_behind_it() {
+        // The lamp is 2 m in front of the figure's chest and 1 m to its right,
+        // the wall 3 m behind it: the shadow falls 1.5 m to the left.
+        let room = relit(Some(Vec3::new(1.0, 0.9, 2.0)), None);
+        let Some(bare) = brightness(&room, None, 1.0) else {
+            return;
+        };
+        let with = brightness(&room, Some(&FigurePose::default()), 1.0).unwrap();
+        let at = |x: f32, y: f32| {
+            let scale = SIZE as f32 / 4.0;
+            (((3.0 - y) * scale) as u32 * SIZE + ((x + 2.0) * scale) as u32) as usize
+        };
+        let ratio = |x: f32, y: f32| with[at(x, y)] / bare[at(x, y)];
+        assert!(ratio(-1.5, 0.9) < 0.75, "no shadow: {}", ratio(-1.5, 0.9));
+        assert!(ratio(1.5, 0.9) > 0.98, "lit side: {}", ratio(1.5, 0.9));
+    }
+
+    #[test]
+    fn walls_keep_a_lamps_light_from_the_figure() {
+        let figure = |wall: bool| {
+            let mut room = relit(Some(Vec3::new(0.0, 0.9, 4.0)), None);
+            room.layers[0].mean = Vec3::splat(0.05);
+            // A 6 x 6 m wall between the figure and the lamp.
+            if wall {
+                room.blockout.vertices = [(-3.0, -2.0), (3.0, -2.0), (3.0, 4.0), (-3.0, 4.0)]
+                    .map(|(x, y)| Vec3::new(x, y, 2.0))
+                    .to_vec();
+                let at = |v| FaceVertex {
+                    v,
+                    vt: None,
+                    vn: None,
+                };
+                room.blockout.faces = vec![[at(0), at(1), at(2)], [at(0), at(2), at(3)]];
+            }
+            let picture = brightness(&room, Some(&FigurePose::default()), 1.0)?;
+            // The middle of the chest, 1.2 m up.
+            Some(picture[((3.0 - 1.2) * 32.0) as usize * SIZE as usize + SIZE as usize / 2])
+        };
+        let Some(open) = figure(false) else {
+            return;
+        };
+        let walled = figure(true).unwrap();
+        assert!(
+            walled < 0.8 * open,
+            "{walled} behind a wall, {open} without"
+        );
+    }
+
+    #[test]
+    fn the_figure_shades_the_sun_layer() {
+        let room = relit(None, Some(Vec3::ONE));
+        let Some(bare) = brightness(&room, None, 1.0) else {
+            return;
+        };
+        let with = brightness(&room, Some(&FigurePose::default()), 1.0).unwrap();
+        // As in the_figure_shades_only_paint_that_is_in_the_sun.
+        let i = ((3.0 - 0.9) * 32.0) as usize * SIZE as usize + ((2.0 - 0.9) * 32.0) as usize;
+        assert!(with[i] < 0.6 * bare[i], "{} of {}", with[i], bare[i]);
+    }
+
+    /// The open room with a red light from everywhere, a green sun, and a blue
+    /// lamp 1 m to the left and 2 m in front of the figure.
+    fn three_lights() -> Room {
+        let mut room = relit(Some(Vec3::new(-1.0, 0.9, 2.0)), Some(Vec3::ONE));
+        let both = room.layers.remove(0);
+        room.layers = [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .enumerate()
+            .map(|(i, colour)| {
+                let pixel = (colour * 65535.0).extend(65535.0).to_array();
+                LightLayer {
+                    pixels: pixel.map(|v| v as u16).repeat((SIZE * SIZE) as usize),
+                    mean: colour * 0.2,
+                    sun: both.sun.filter(|_| i == 1).map(|v| v * colour),
+                    lamps: if i == 2 { both.lamps.clone() } else { vec![] },
+                    ..both.clone()
+                }
+            })
+            .collect();
+        room
+    }
+
+    /// The light in each pixel of `room`, but for a common factor.
+    fn light_in(room: &Room, frame: &Frame) -> Option<Vec<Vec3>> {
+        let (device, queue) = gpu()?;
+        let renderer = RoomRenderer::new(&device, &queue, room);
+        let pixels = renderer.render_to_pixels(&device, &queue, frame);
+        let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
+        let paint = Vec3::from_array([PAINT[0], PAINT[1], PAINT[2]].map(linear));
+        let light = |p: &[u8]| Vec3::from_array([p[0], p[1], p[2]].map(linear)) / paint;
+        Some(pixels.chunks_exact(4).map(light).collect())
+    }
+
+    fn pixel(x: f32, y: f32) -> usize {
+        let scale = SIZE as f32 / 4.0;
+        (((3.0 - y) * scale) as u32 * SIZE + ((x + 2.0) * scale) as u32) as usize
+    }
+
+    #[test]
+    fn every_light_has_its_own_picture_and_strength() {
+        let room = three_lights();
+        for on in 0..8_u32 {
+            let weights =
+                [0, 1, 2].map(|i| Vec3::splat((on >> i & 1) as f32 * (0.05 + 0.05 * i as f32)));
+            let frame = Frame {
+                weights: &weights,
+                ..Default::default()
+            };
+            let Some(light) = light_in(&room, &frame) else {
+                return;
+            };
+            let light = light[pixel(0.5, 1.0)];
+            let sum = light.element_sum().max(1e-6);
+            let wanted = Vec3::new(weights[0].x, weights[1].y, weights[2].z);
+            let wanted = wanted / wanted.element_sum().max(1e-6);
+            let off = (light / sum - wanted).abs().max_element();
+            assert!(off < 0.03, "{light} for {weights:?}");
+        }
+    }
+
+    #[test]
+    fn the_figure_keeps_each_light_from_its_own_places() {
+        let room = three_lights();
+        let pose = FigurePose::default();
+        let frame = |pose| Frame {
+            pose,
+            weights: &[Vec3::ONE; 3],
+            ..Default::default()
+        };
+        let Some(bare) = light_in(&room, &frame(None)) else {
+            return;
+        };
+        let with = light_in(&room, &frame(Some(&pose))).unwrap();
+        // What is left of the sun and the lamp, next to the light from
+        // everywhere. The sun's shadow falls to the left, the lamp's to the
+        // right.
+        let left = |x: f32, y: f32| {
+            let [with, bare] = [&with, &bare].map(|p| p[pixel(x, y)] / p[pixel(x, y)].x);
+            with / bare
+        };
+        let (sun, lamp) = (left(-0.9, 0.9), left(1.5, 0.9));
+        assert!(sun.y < 0.3 && sun.z > 0.9, "in the sun's shadow: {sun}");
+        assert!(lamp.z < 0.6 && lamp.y > 0.9, "in the lamp's: {lamp}");
+    }
+
+    #[test]
+    fn a_wall_keeps_the_sun_layer_from_the_figure() {
+        let mut room = three_lights();
+        let chest = |room: &Room| {
+            let pose = FigurePose::default();
+            let frame = Frame {
+                pose: Some(&pose),
+                weights: &[Vec3::ONE; 3],
+                ..Default::default()
+            };
+            Some(light_in(room, &frame)?[pixel(0.02, 1.2)])
+        };
+        let Some(open) = chest(&room) else {
+            return;
+        };
+        let wall = half_open().blockout;
+        room.blockout = wall;
+        for v in &mut room.blockout.vertices {
+            v.x += 4.0; // now past the way to the sun
+        }
+        let shaded = chest(&room).unwrap();
+        let share = (shaded.y / shaded.x) / (open.y / open.x);
+        assert!(share < 0.8, "{shaded} behind a wall, {open} without");
+    }
+
+    #[test]
+    fn a_dark_picture_hides_the_weather_too() {
+        let mut room = relit(None, None);
+        room.weather = vec![octo_asset::room::Weather {
+            falling: Falling::Snow,
+            space: Space {
+                low: Vec3::new(-2.0, -1.0, -2.0),
+                high: Vec3::new(2.0, 3.0, 0.0),
+            },
+        }];
+        let pose = FigurePose::default();
+        let average = |fade: f32| {
+            let frame = Frame {
+                pose: Some(&pose),
+                fade,
+                air: Air {
+                    snow: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let light = light_in(&room, &frame)?;
+            Some(light.iter().map(|l| l.x).sum::<f32>() / light.len() as f32)
+        };
+        let Some(bright) = average(1.0) else {
+            return;
+        };
+        let half = average(0.5).unwrap() / bright;
+        assert!((0.45..0.55).contains(&half), "{half} of the light");
+        assert_eq!(average(0.0), Some(0.0));
+    }
+
+    /// How much brighter each pixel is with something in the air, in 0..1.
+    fn with_air(room: &Room, air: Air) -> Option<Vec<f32>> {
+        with_air_at(room, air, 3.0, None)
+    }
+
+    fn with_air_at(
+        room: &Room,
+        air: Air,
+        time: f32,
+        pose: Option<&FigurePose>,
+    ) -> Option<Vec<f32>> {
+        let (device, queue) = gpu()?;
+        let renderer = RoomRenderer::new(&device, &queue, room);
+        let picture = |air: Air| {
+            let frame = Frame {
+                air,
+                time,
+                pose,
+                ..Default::default()
+            };
+            renderer.render_to_pixels(&device, &queue, &frame)
+        };
+        let sum = |p: &[u8]| p[..3].iter().map(|&v| v as f32).sum::<f32>() / 765.0;
+        let (bare, full) = (picture(Air::default()), picture(air));
+        let pairs = bare.chunks_exact(4).zip(full.chunks_exact(4));
+        Some(pairs.map(|(a, b)| sum(b) - sum(a)).collect())
+    }
+
+    fn column(i: usize) -> f32 {
+        ((i as u32 % SIZE) as f32 + 0.5) * 4.0 / SIZE as f32 - 2.0
+    }
+
+    #[test]
+    fn rain_and_snow_fall_only_where_they_should() {
+        let air = Air {
+            rain: 1.0,
+            ..Default::default()
+        };
+        let mut room = relit(None, None);
+        room.weather = vec![octo_asset::room::Weather {
+            falling: Falling::Rain,
+            space: Space {
+                low: Vec3::new(-2.0, -1.0, -2.0),
+                high: Vec3::new(-0.5, 3.0, 0.0),
+            },
+        }];
+        let Some(rain) = with_air(&room, air) else {
+            return;
+        };
+        let wet = |change: &[f32]| {
+            let changed = change.iter().enumerate().filter(|(_, v)| v.abs() > 0.02);
+            changed.map(|(i, _)| column(i)).collect::<Vec<_>>()
+        };
+        let drops = wet(&rain);
+        assert!(drops.len() > 200, "{} pixels of rain", drops.len());
+        // The wind blows it a little to the right.
+        assert!(drops.iter().all(|&x| x < -0.1), "rain in the dry half");
+
+        let snow = Air {
+            snow: 1.0,
+            ..Default::default()
+        };
+        assert!(wet(&with_air(&room, snow).unwrap()).is_empty(), "it snows");
+        room.weather[0].falling = Falling::Snow;
+        assert!(wet(&with_air(&room, snow).unwrap()).len() > 100);
+
+        // Behind something painted, and where nothing is painted at all.
+        for depth in [room.camera.ndc_depth(8.0), 1.0] {
+            room.depth.fill(depth);
+            assert!(wet(&with_air(&room, snow).unwrap()).is_empty(), "{depth}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_weather_has_its_own_place() {
+        let weather = |falling, low: [f32; 3], high: [f32; 3]| octo_asset::room::Weather {
+            falling,
+            space: Space {
+                low: low.into(),
+                high: high.into(),
+            },
+        };
+        let mut room = relit(None, None);
+        room.weather = vec![
+            weather(Falling::Rain, [-2.0, -1.0, -2.0], [-0.8, 3.0, 0.0]),
+            weather(Falling::Snow, [0.8, -1.0, -2.0], [2.0, 3.0, 0.0]),
+            // In the middle of a column of pixels, since a drop is thinner than one.
+            weather(Falling::Drip, [0.1094, 0.0, 0.0], [0.1094, 2.0, 0.0]),
+        ];
+        let (rain, snow) = (
+            Air {
+                rain: 1.0,
+                ..Default::default()
+            },
+            Air {
+                snow: 1.0,
+                ..Default::default()
+            },
+        );
+        let wet = |air: Air, time: f32| {
+            let change = with_air_at(&room, air, time, None)?;
+            let changed = change.iter().enumerate().filter(|(_, v)| v.abs() > 0.02);
+            Some(changed.map(|(i, _)| column(i)).collect::<Vec<_>>())
+        };
+        let Some(flakes) = wet(snow, 3.0) else {
+            return;
+        };
+        assert!(flakes.len() > 40, "{} pixels of snow", flakes.len());
+        assert!(flakes.iter().all(|&x| x > 0.5), "it snows where it rains");
+        // The drop falls for 0.64 seconds. This camera cannot see its ring.
+        for (time, falling) in [(0.3, true), (0.55, true), (1.4, false)] {
+            let drops = wet(rain, time).unwrap();
+            let drip = drops.iter().filter(|x| (**x - 0.1).abs() < 0.3).count();
+            assert_eq!(drip > 0, falling, "{drip} pixels of the drip at {time} s");
+            assert!(drops.iter().all(|&x| x < 0.5), "it rains where it snows");
+        }
+    }
+
+    #[test]
+    fn a_lamp_glows_in_the_haze_of_its_own_room() {
+        let haze = Air {
+            haze: 1.0,
+            ..Default::default()
+        };
+        let glow = |x: f32| {
+            let mut room = relit(Some(Vec3::new(x, 1.0, 0.0)), None);
+            room.inside = Some(Space {
+                low: Vec3::new(-0.5, -1.0, -3.0),
+                high: Vec3::new(2.0, 3.0, 2.8),
+            });
+            Some(with_air(&room, haze)?.into_iter().fold(0.0, f32::max))
+        };
+        let Some(inside) = glow(1.0) else {
+            return;
+        };
+        assert!(inside > 0.02, "no glow: {inside}");
+        assert!(glow(-1.0).unwrap() < 1e-3, "the lamp next door glows");
+    }
+
+    #[test]
+    fn the_figure_stands_in_the_sunbeams() {
+        let haze = Air {
+            haze: 1.0,
+            ..Default::default()
+        };
+        let room = half_open();
+        let Some(empty) = with_air(&room, haze) else {
+            return;
+        };
+        let with = with_air_at(&room, haze, 3.0, Some(&FigurePose::default())).unwrap();
+        // Here the wall is in the sun, but not all of the air in front of it.
+        let sum = |glow: &[f32]| {
+            let rows = (0..10).map(|i| 0.7 + 0.05 * i as f32);
+            rows.map(|y| glow[pixel(-0.45, y)]).sum::<f32>()
+        };
+        let share = sum(&with) / sum(&empty);
+        assert!(share < 0.85, "{share} of the beam is left");
+    }
+
+    /// The sun shines in from behind the viewer, past a wall that covers the
+    /// left half of the picture 2.9 m in front of the figure.
+    fn half_open() -> Room {
+        let mut room = relit(None, Some(Vec3::splat(4.0)));
+        room.inside = Some(Space {
+            low: Vec3::new(-2.0, -1.0, -3.0),
+            high: Vec3::new(2.0, 3.0, 2.8),
+        });
+        room.blockout.vertices = [(-9.0, -5.0), (0.0, -5.0), (0.0, 9.0), (-9.0, 9.0)]
+            .map(|(x, y)| Vec3::new(x, y, 2.9))
+            .to_vec();
+        let at = |v| FaceVertex {
+            v,
+            vt: None,
+            vn: None,
+        };
+        room.blockout.faces = vec![[at(0), at(1), at(2)], [at(0), at(2), at(3)]];
+        room
+    }
+
+    #[test]
+    fn haze_shows_the_beam_that_comes_through_the_opening() {
+        let air = Air {
+            haze: 1.0,
+            ..Default::default()
+        };
+        let mut room = half_open();
+        let Some(glow) = with_air(&room, air) else {
+            return;
+        };
+        // In a room that ends 1.5 m earlier, a quarter less of the way is hazy.
+        room.inside.as_mut().unwrap().low.z = -1.5;
+        let shorter = with_air(&room, air).unwrap();
+        let sum = |glow: &[f32]| {
+            (0..20)
+                .map(|i| glow[pixel(1.5, 0.05 * i as f32)])
+                .sum::<f32>()
+        };
+        let share = sum(&shorter) / sum(&glow);
+        assert!((0.6..0.9).contains(&share), "haze outside: {share}");
+        let near = |x: f32, y: f32| {
+            let row = ((3.0 - y) * 32.0) as usize;
+            let pixels = (0..SIZE as usize).map(|i| (row * SIZE as usize) + i);
+            let close: Vec<f32> = pixels
+                .filter(|&i| (column(i) - x).abs() < 0.15)
+                .map(|i| glow[i])
+                .collect();
+            close.iter().sum::<f32>() / close.len() as f32
+        };
+        assert!(near(1.5, 1.0) > 0.03, "no beam: {}", near(1.5, 1.0));
+        assert!(near(-1.9, 1.0).abs() < 0.004, "light behind the wall");
+        // The sun is low; under the ceiling its light cannot come from above.
+        assert!(near(1.5, 2.95) < 0.5 * near(1.5, 1.0), "no ceiling");
+    }
+
+    #[test]
+    fn dust_shows_only_in_the_sun() {
+        let air = Air {
+            dust: 1.0,
+            ..Default::default()
+        };
+        let Some(dust) = with_air(&half_open(), air) else {
+            return;
+        };
+        let count = |lit: bool| {
+            let there = |i: usize| {
+                if lit {
+                    column(i) > 0.5
+                } else {
+                    column(i) < -1.8
+                }
+            };
+            let specks = dust.iter().enumerate();
+            specks.filter(|&(i, v)| *v > 0.01 && there(i)).count()
+        };
+        assert!(count(true) > 30, "{} specks in the sun", count(true));
+        assert_eq!(count(false), 0);
+    }
+
     #[test]
     fn the_window_shows_the_picture_between_black_bars() {
-        let Some((device, queue)) = pollster::block_on(octo_gpu::headless()) else {
+        let Some((device, queue)) = gpu() else {
             return;
         };
         let mut room = room(false, true);
@@ -718,7 +1594,7 @@ mod tests {
         });
         let present = PresentPass::new(&device, &renderer, COLOR_FORMAT);
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.render(&device, &queue, &mut encoder, None);
+        renderer.render(&device, &queue, &mut encoder, &Frame::default());
         let view = window.create_view(&Default::default());
         present.render(&mut encoder, &view, (3 * SIZE, 2 * SIZE));
         let pixels = read_pixels(&device, &queue, encoder, &window);

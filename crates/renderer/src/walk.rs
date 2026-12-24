@@ -6,12 +6,24 @@ use glam::{Vec2, Vec3};
 use octo_asset::room::RoomCamera;
 use octo_core::Model;
 
+use crate::gait::SPEED;
+
 const CELL: f32 = 0.05;
 /// Obstacles lower than this can be stepped over.
 const STEP: f32 = 0.15;
 /// Rooms larger than twice this, such as ones that stand on a wide ground
 /// plane, only get a map of the part the camera looks at. In metres.
 const REACH: f32 = 25.0;
+/// How gently the figure slows down in front of a wall, in metres per second
+/// each second.
+const EASE: f32 = 2.0;
+/// How far from a wall it begins to turn along it.
+const MARGIN: f32 = 0.45;
+/// The share of the way that has to lead along a wall for it to be followed.
+const ALONG: f32 = 0.4;
+/// The cells of a slanted wall are a staircase. This much of it counts as one
+/// wall, in metres of distance.
+const BLUR: f32 = 0.15;
 
 pub struct WalkMap {
     /// Height of the floor: the level with the most upward-facing area that
@@ -207,6 +219,66 @@ impl WalkMap {
         from
     }
 
+    /// Where a figure at `at` goes when it wants to go in `direction`: the part
+    /// of it that leads into a wall fades out on the way there, so that the
+    /// figure has turned along the wall when it reaches it. That is `None`
+    /// straight at a wall and in a corner. The other number is the share of
+    /// its full speed at which it can still stop.
+    pub fn way(&self, at: Vec2, direction: Vec2) -> (Option<Vec2>, f32) {
+        let near = self.obstacles(at, self.radius + MARGIN);
+        // Which way, and how fast: it turns early, but only slows down late.
+        let (mut way, mut pace) = (direction, direction);
+        let mut first: Option<Vec2> = None;
+        // The nearest wall, and in a corner the other one.
+        for _ in 0..2 {
+            let others = near
+                .iter()
+                .filter(|(away, distance)| first.is_none_or(|n| away.dot(n) < 0.5 * distance));
+            let Some(closest) = others.clone().map(|o| o.1).min_by(f32::total_cmp) else {
+                break;
+            };
+            let normal = others
+                .map(|(away, distance)| *away * (closest + BLUR - distance).max(0.0))
+                .sum::<Vec2>()
+                .normalize_or_zero();
+            let gap = (closest - self.radius).max(0.0);
+            let most = (2.0 * EASE * gap).sqrt() / SPEED;
+            pace += normal * (-pace.dot(normal) - most).max(0.0);
+            let close = 1.0 - (gap / MARGIN).min(1.0);
+            way += normal * (-way.dot(normal)).max(0.0) * close;
+            first = Some(normal);
+        }
+        let along = way.length() >= ALONG;
+        (along.then_some(way), pace.length().min(1.0))
+    }
+
+    /// The way from every cell within `reach` where nobody can stand to `at`,
+    /// and its length.
+    fn obstacles(&self, at: Vec2, reach: f32) -> Vec<(Vec2, f32)> {
+        let at = (at - self.origin) / CELL;
+        let reach = reach / CELL;
+        let (low, high) = ((at - reach).floor(), (at + reach).floor());
+        let mut found = Vec::new();
+        for row in low.y as i32..=high.y as i32 {
+            for column in low.x as i32..=high.x as i32 {
+                let inside = (0..self.columns as i32).contains(&column)
+                    && (0..self.rows as i32).contains(&row);
+                if inside {
+                    let cell = row as usize * self.columns + column as usize;
+                    if self.floor[cell] && !self.blocked[cell] {
+                        continue;
+                    }
+                }
+                let corner = Vec2::new(column as f32, row as f32);
+                let away = at - at.clamp(corner, corner + 1.0);
+                if away.length() < reach {
+                    found.push((away * CELL, away.length() * CELL));
+                }
+            }
+        }
+        found
+    }
+
     /// The free spot nearest to `wanted`, or `None` if the room has none.
     pub fn nearest_free(&self, wanted: Vec2) -> Option<Vec2> {
         if self.is_free(wanted) {
@@ -275,8 +347,10 @@ fn pieces(triangles: &[[Vec3; 3]], low: Vec2, high: Vec2) -> Vec<[Vec3; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gait::{Body, Gait};
     use glam::Mat4;
     use octo_core::FaceVertex;
+    use std::f32::consts::PI;
 
     fn camera(eye: Vec3, target: Vec3, orthographic: bool) -> RoomCamera {
         let forward = (target - eye).normalize();
@@ -450,6 +524,103 @@ mod tests {
             "jitters from {there} to {later}"
         );
         assert!((there - start).perp_dot(straight).abs() < 1e-3, "{there}");
+    }
+
+    #[test]
+    fn walls_neither_stop_the_legs_dead_nor_cross_them() {
+        // A box in the middle, and a slanted wall across a corner.
+        let mut model = room(1.0);
+        let (from, to) = ([-1.9, 0.0, -0.6], [-0.6, 0.0, -1.9]);
+        let raised = |[x, _, z]: [f32; 3]| [x, 2.0, z];
+        add_quad(&mut model, [from, to, raised(to), raised(from)]);
+        let map = map_of(&model);
+        let dt = 1.0 / 60.0;
+        let starts = [
+            (-1.0, 1.0),
+            (1.2, 1.0),
+            (1.0, -1.2),
+            (-0.8, 0.2),
+            (0.0, 1.5),
+        ];
+        for (x, y) in starts {
+            for eighth in 0..16 {
+                let direction = Vec2::from_angle(eighth as f32 * PI / 8.0);
+                let mut body = Body::new(map.nearest_free(Vec2::new(x, y)).unwrap(), 0.0);
+                let mut gait = Gait::new(body.at, 0.0);
+                for i in 0..240 {
+                    let before = body.velocity.length();
+                    body.walk(direction, Some(&map), dt);
+                    gait.update(body.at, body.velocity, body.heading, dt);
+                    let what = format!("from {x} {y}, way {eighth}, frame {i}");
+                    assert!(map.is_free(body.at), "into a wall {what}");
+                    let lost = before - body.velocity.length();
+                    assert!(lost < 0.31, "stops dead, {lost} m/s {what}");
+                    let at = Vec3::new(body.at.x, 0.0, body.at.y);
+                    let [left, right] = gait.pose(at, body.heading).feet;
+                    let gap = right.ankle.x - left.ankle.x;
+                    assert!(gap > 0.03, "feet {gap} apart {what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_figure_turns_along_a_wall_before_it_gets_there_and_not_back() {
+        let map = map_of(&only(flat(2.0, 0.0)));
+        let mut body = Body::new(Vec2::new(0.5, -1.5), PI / 4.0);
+        let mut reached = false;
+        for i in 0..300 {
+            body.walk(Vec2::ONE, Some(&map), 1.0 / 60.0);
+            // The figure can go as far as 1.8, and heading 0 is along the edge.
+            if !reached && body.at.x > 1.76 {
+                reached = true;
+                assert!(body.heading < 0.35, "heads for the edge: {body:?}");
+                assert!(body.velocity.x < 0.45, "bumps into the edge: {body:?}");
+            }
+            if reached {
+                assert!(body.heading.abs() < 0.4, "turns back, frame {i}: {body:?}");
+            }
+        }
+        assert!(body.at.min_element() > 1.65, "stops early: {body:?}");
+    }
+
+    #[test]
+    fn in_a_corner_the_figure_stops_for_good() {
+        let map = map_of(&only(flat(2.0, 0.0)));
+        for degrees in (5..90).step_by(5) {
+            let direction = Vec2::from_angle((degrees as f32).to_radians());
+            for start in [Vec2::ZERO, Vec2::new(1.2, 0.0), Vec2::new(0.3, 1.1)] {
+                let mut body = Body::new(start, 0.0);
+                let mut stood = false;
+                for i in 0..600 {
+                    body.walk(direction, Some(&map), 1.0 / 60.0);
+                    let still = i > 60 && body.velocity == Vec2::ZERO;
+                    let what = format!("at {degrees} degrees from {start}, frame {i}: {body:?}");
+                    assert!(still || !stood, "sets off again {what}");
+                    assert!(still || i < 420, "still walks {what}");
+                    stood = still;
+                }
+                // It does not follow a wall that it walks nearly straight at.
+                let short = body.at.min_element() < 1.6;
+                let diagonal = (30..=60).contains(&degrees);
+                assert!(!diagonal || !short, "stops short of the corner: {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_figure_goes_up_to_a_wall_and_stops_there() {
+        let map = map_of(&room(1.0));
+        let mut body = Body::new(Vec2::new(0.0, 1.8), PI);
+        for _ in 0..180 {
+            body.walk(Vec2::NEG_Y, Some(&map), 1.0 / 60.0);
+        }
+        // The box ends at 0.5, and the figure reaches 0.2 further.
+        assert!((0.7..0.8).contains(&body.at.y), "stops at {}", body.at);
+        assert_eq!(body.velocity, Vec2::ZERO);
+        let stood = body.clone();
+        body.walk(Vec2::NEG_Y, Some(&map), 1.0 / 60.0);
+        assert_eq!((body.at, body.heading), (stood.at, stood.heading));
     }
 
     #[test]
