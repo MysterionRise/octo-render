@@ -1,0 +1,179 @@
+{
+  "rooms": {
+    "lounge": "a lived-in lounge, seen from high above at an angle like a stage set with the front walls and ceiling removed. Two plain teal-green walls meet at the back corner, above bare rust-orange floorboards. Against the left wall stand a slim floor lamp with a pale shade and a mustard-yellow sofa under a window divided into six panes. In the back corner is a black iron stove with a tall pipe. Against the right wall stand a dark bookcase full of coloured books and a wooden sideboard with a small radio and a blue vase, below one plain dark blue picture. A red armchair faces the stove. A deep violet rug with a thin ochre border lies on the floor. A square pale stone column stands to the right of the rug. In front is a round wooden table with papers and a green bottle, and two plain wooden chairs. A suitcase and three books lie on the floor on the left. There is an open doorway at the left end of the left wall and another at the right end of the right wall.",
+    "printshop": "an old print shop, seen from high above at an angle like a stage set with the front walls and ceiling removed. Two rust-red brick walls meet at the back corner, above a bare blue-grey concrete floor. In the middle stands a heavy black iron printing press with a steel roller, a large brass flywheel and a white sheet of paper. Beside it a thick wooden post carries a long wooden beam to the left wall, and a green enamel lamp shade hangs from the beam above the press. Against the left wall stand a low wooden cabinet of small type drawers and blocks, two metal ink drums, one black and one blue, and three white sheets hanging on a line to dry. Against the right wall stand a long wooden workbench with jars, a stack of paper and an iron vice, below a wide window divided into eight panes with a dark street outside, then a wooden ladder leaning on the wall, stacks of white and ochre paper on a pallet, and two wooden crates. A plain wooden chair stands at the front left. A steel bucket stands in a dark puddle on the floor.",
+    "glasshouse": "an old glasshouse, seen from high above at an angle like a stage set with the front walls and ceiling removed. Two glazed walls of large square panes in sage-green frames meet at the back corner, with white snow outside, above a pale lilac stone floor. Along both walls run low brick beds of dark soil planted with spiky green plants. A tall green cactus with two arms grows in a terracotta pot in the back corner. A palm with a ringed trunk and broad green leaves stands in a large terracotta tub near the middle. On the right is a wooden potting bench with three small terracotta pots. A white wooden chair stands on the left, with two ochre sacks and a small steel watering can near the front. Thin ragged patches of white snow lie on the floor."
+  },
+  "light": "The light is soft, flat and even everywhere, as on an overcast day: no sunlight, no beams of light, no cast shadows, and every lamp is off.",
+  "end": "Everything outside the room is flat, plain, very dark blue-black. Nobody is in the room.",
+  "styles": {
+    "a-loose-oil": {
+      "opening": "An Expressionist oil painting of",
+      "look": "Oil paint on canvas in long, loose, visible strokes, strong unnatural colour, melancholy mood, crisp dark contours around every object and straight clean wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 2,
+      "base_image": "strokes",
+      "brush": {}
+    },
+    "b-palette-knife": {
+      "opening": "A palette-knife oil painting, built from thick square slabs of paint, of",
+      "look": "Every surface is a patchwork of thick, flat, broken slabs of oil paint laid on with a palette knife, with ridges between them and colours left unblended side by side. Straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 0.75,
+        "width": 3.0,
+        "amount": 0.8,
+        "spread": 22,
+        "noise": 15,
+        "contrast": 0.2,
+        "accent": 0.22,
+        "vivid": 1.6
+      }
+    },
+    "c-swirling": {
+      "opening": "A Post-Impressionist oil painting, full of swirling lines of thick paint, of",
+      "look": "Every surface is built from long, thin, curved strokes of thick paint that flow and swirl like currents, in vivid complementary colours, with dark blue contours around every object and straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 1.0,
+        "width": 0.5,
+        "amount": 3.5,
+        "curl": 0.9,
+        "vivid": 1.9,
+        "noise": 16,
+        "contrast": 0.16,
+        "accent": 0.25,
+        "contour": 3,
+        "ink": "#16204a"
+      }
+    },
+    "d-weathered": {
+      "opening": "A dark, weathered, sombre oil painting of",
+      "look": "Muted dirty colours, umber, grey-teal and dull violet with rare touches of rust red. Scraped, dry, broken strokes, stained and decaying surfaces, heavy black drawing around every object, straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 1.3,
+        "width": 1.3,
+        "amount": 1.4,
+        "vivid": 0.7,
+        "tint": [
+          -14,
+          -14,
+          -20
+        ],
+        "noise": 9,
+        "contrast": 0.3,
+        "accent": 0.05,
+        "accents": [
+          "#c8401e",
+          "#b8762a"
+        ],
+        "strength": 0.8,
+        "contour": 3,
+        "ink": "#0e0c12"
+      }
+    },
+    "e-gouache": {
+      "opening": "A flat, matte gouache illustration of",
+      "look": "Simple flat shapes in a few quiet colours, matte paper, dry-brush texture inside large plain areas, no outlines, soft nostalgic mood, straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 2.2,
+        "width": 3.5,
+        "amount": 1.0,
+        "flat": 0.9,
+        "noise": 3,
+        "contrast": 0.05,
+        "accent": 0.0,
+        "vivid": 1.35
+      }
+    },
+    "f-ink-wash": {
+      "opening": "A loose ink and watercolour drawing on white paper of",
+      "look": "Scratchy uneven black ink lines, pale transparent watercolour washes that leave gaps of bare white paper, light and airy, straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 1.6,
+        "width": 2.4,
+        "amount": 0.7,
+        "paper": "#efe8d8",
+        "wash": 0.35,
+        "noise": 8,
+        "contrast": 0.12,
+        "accent": 0.06,
+        "vivid": 1.7,
+        "contour": 3,
+        "ink": "#0a0a10"
+      }
+    },
+    "g-fauvist": {
+      "opening": "A wild Fauvist oil painting in clashing pure colours of",
+      "look": "Pure unmixed colours straight from the tube, orange, pink, lemon, emerald and ultramarine, side by side in broad flat strokes, thick bright blue contours around every object, straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 1.1,
+        "width": 1.8,
+        "amount": 1.4,
+        "vivid": 2.6,
+        "noise": 12,
+        "contrast": 0.12,
+        "accent": 0.38,
+        "accents": [
+          "#ff3d7f",
+          "#ffd21f",
+          "#1fc27a",
+          "#2b4bff"
+        ],
+        "strength": 0.6,
+        "contour": 5,
+        "ink": "#1a1f7a"
+      }
+    },
+    "h-pastel": {
+      "opening": "A chalk pastel drawing on dark paper of",
+      "look": "Fine dry hatched lines of coloured chalk with the dark paper showing between them, glowing colour, grainy texture, hushed and lonely, straight wall edges.",
+      "control": "edges",
+      "scale": 0.75,
+      "seed": 1,
+      "start": 3,
+      "base_image": "strokes",
+      "brush": {
+        "length": 0.6,
+        "width": 0.2,
+        "amount": 7.0,
+        "spread": 6,
+        "paper": "#231f2e",
+        "noise": 14,
+        "contrast": 0.2,
+        "accent": 0.14,
+        "vivid": 1.7
+      }
+    }
+  }
+}

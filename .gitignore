@@ -28,4 +28,5 @@ output.tga
 .venv-paint/
 painted-room-out/
 room-passes/
+/rooms/
 __pycache__/
