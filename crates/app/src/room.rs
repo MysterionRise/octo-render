@@ -12,7 +12,7 @@ use octo_gpu::GpuContext;
 use octo_renderer::walk::WalkMap;
 use octo_renderer::{
     figure,
-    gait::{Body, Gait},
+    gait::{Body, Gait, SPEED},
     room::{FigurePose, Frame},
 };
 use octo_renderer::{PresentPass, RoomRenderer};
@@ -41,14 +41,14 @@ Room options:
   --shot FILE       save one PNG and exit, without opening a window
   --empty           leave the figure out of the --shot picture
   --route STEPS     walk by script: \"X,Y\" goes there in a straight line, in the
-                    room the figure is in by then, \"wait:S\" stands for S
-                    seconds, \"light\" changes the light and \"style:N\" the
-                    style, like the key N
+                    room the figure is in by then, and \"wait:S\" stands for S
+                    seconds. With --relight, \"light\" changes the light and
+                    \"style:N\" the style, like the key N
   --film FILE       with --route: save raw RGBA frames, 30 per second, and
                     exit; - writes them to standard output, for ffmpeg
 
 Keys: WASD or the arrow keys walk, L changes the light, 1 to 9 pick a style,
-0 goes back to the painting of the start, Esc quits.";
+0 goes back to each room's own painting, Esc quits.";
 
 const HEIGHT: f32 = 1.75;
 const FADE: f32 = 4.0; // seconds from one mood to the next
@@ -158,6 +158,13 @@ impl Options {
         }
         if options.film.is_some() == options.route.is_empty() {
             return Err("--route and --film only work together".into());
+        }
+        if options.film.is_some() && options.shot.is_some() {
+            return Err("--shot and --film do not work together".into());
+        }
+        let relit = |leg: &Leg| matches!(leg, Leg::Light | Leg::Style(_));
+        if !options.relight && options.route.iter().any(relit) {
+            return Err("--route: light and style:N only work with --relight".into());
         }
         Ok(options)
     }
@@ -378,7 +385,8 @@ struct Place {
     shown: Option<String>,
 }
 
-/// Load the first room, then all rooms that its doors lead to, and so on.
+/// Load the first room, then all rooms that its doors lead to, and so on. A
+/// door to a room that cannot be shown stays closed.
 fn load_places(options: &Options) -> Result<Vec<Place>, String> {
     let load = |folder: &Path, painting: &Path| load_room(folder, painting, options.relight);
     let painting = options
@@ -398,21 +406,27 @@ fn load_places(options: &Options) -> Result<Vec<Place>, String> {
     if options.shot.is_some() {
         return Ok(places);
     }
+    let mut broken: Vec<PathBuf> = Vec::new();
     loop {
-        let mut wanted: Vec<&PathBuf> = Vec::new();
+        let mut wanted: Vec<PathBuf> = Vec::new();
         for door in places.iter().flat_map(|p| &p.room.doors) {
-            let known = places.iter().any(|p| p.folder == door.to) || wanted.contains(&&door.to);
+            let known = places.iter().any(|p| p.folder == door.to)
+                || wanted.contains(&door.to)
+                || broken.contains(&door.to);
             if !known {
-                wanted.push(&door.to);
+                wanted.push(door.to.clone());
             }
         }
         if wanted.is_empty() {
+            for note in close_doors(&mut places) {
+                eprintln!("note: {note}");
+            }
             return Ok(places);
         }
         let found: Vec<Result<Place, String>> = std::thread::scope(|scope| {
             let loads: Vec<_> = wanted
                 .iter()
-                .map(|&folder| {
+                .map(|folder| {
                     scope.spawn(move || {
                         let painting = default_painting(folder, options.relight);
                         let room = load(folder, &painting)?;
@@ -431,16 +445,54 @@ fn load_places(options: &Options) -> Result<Vec<Place>, String> {
                 |t: std::thread::ScopedJoinHandle<_>| t.join().expect("loading a room failed");
             loads.into_iter().map(join).collect()
         });
-        for place in found {
-            places.push(place?);
+        for (folder, place) in wanted.into_iter().zip(found) {
+            match place {
+                Ok(place) => places.push(place),
+                Err(e) => {
+                    eprintln!("note: {e}");
+                    broken.push(folder);
+                }
+            }
         }
     }
 }
 
-/// Where a figure appears that came to `folder` from the room `from`: just
-/// inside the door that leads back, facing away from it.
-fn arrival<'a>(doors: &'a [Door], from: &Path) -> Option<(Vec2, f32, &'a Door)> {
-    let door = doors.iter().find(|d| d.to == from)?;
+/// Take away the doors that lead to no room, or to one without a door back.
+/// Returns what to say about them.
+fn close_doors(places: &mut [Place]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let known: Vec<(PathBuf, Vec<PathBuf>)> = places
+        .iter()
+        .map(|p| {
+            let doors = p.room.doors.iter().map(|d| d.to.clone());
+            (p.folder.clone(), doors.collect())
+        })
+        .collect();
+    for place in places {
+        let folder = &place.folder;
+        place.room.doors.retain(|door| {
+            let target = known.iter().find(|(to, _)| *to == door.to);
+            let open = target.is_some_and(|(_, back)| back.contains(folder));
+            if !open {
+                notes.push(format!(
+                    "the door from {} to {} stays closed{}",
+                    folder.display(),
+                    door.to.display(),
+                    target.map_or("", |_| ", because no door leads back")
+                ));
+            }
+            open
+        });
+    }
+    notes
+}
+
+/// Where a figure appears that left the room `from` in the direction `out`:
+/// just inside the door that leads back, facing away from it. Of several such
+/// doors, that is the one opposite.
+fn arrival<'a>(doors: &'a [Door], from: &Path, out: Vec2) -> Option<(Vec2, f32, &'a Door)> {
+    let back = doors.iter().filter(|d| d.to == from);
+    let door = back.min_by(|a, b| a.out.dot(out).total_cmp(&b.out.dot(out)))?;
     let heading = (-door.out.x).atan2(-door.out.y);
     Some((door.at - door.out * 0.35, heading, door))
 }
@@ -450,6 +502,9 @@ fn arrival<'a>(doors: &'a [Door], from: &Path) -> Option<(Vec2, f32, &'a Door)> 
 struct Passage {
     /// The room to go to, until the picture is dark.
     to: Option<usize>,
+    /// Where the door is, and which way it leads.
+    at: Vec2,
+    out: Vec2,
     dark: f32,
 }
 
@@ -554,11 +609,9 @@ impl World {
     /// Advance by `dt` seconds, with the figure going in the floor direction
     /// `wanted`. Returns whether anything on screen goes on changing.
     fn step(&mut self, mut wanted: Vec2, dt: f32) -> bool {
-        if let Some(to) = self.passage.to {
+        if self.passage.to.is_some() {
             // Walk on through the door until it is dark.
-            let to = &self.places[to].folder;
-            let door = self.place().room.doors.iter().find(|d| d.to == *to);
-            wanted = door.map_or(Vec2::ZERO, |d| d.out);
+            wanted = self.passage.out;
         }
         let place = &mut self.places[self.here];
         let before = place.walker.body.at;
@@ -566,14 +619,15 @@ impl World {
         let changing = place.lights.update(dt);
         let after = place.walker.body.at;
         let door = place.room.doors.iter().find(|d| d.crossed(before, after));
-        if let Some(to) = door.map(|d| d.to.clone()) {
+        if let Some(Door { to, at, out, .. }) = door.cloned() {
             self.passage.to = self.places.iter().position(|p| p.folder == to);
+            (self.passage.at, self.passage.out) = (at, out);
         }
         if let Some(next) = self.passage.update(dt) {
             let from = self.places[self.here].folder.clone();
             self.here = next;
             let place = &mut self.places[next];
-            if let Some((at, heading, _)) = arrival(&place.room.doors, &from) {
+            if let Some((at, heading, _)) = arrival(&place.room.doors, &from, self.passage.out) {
                 place.walker.appear(at, heading);
             }
         }
@@ -602,9 +656,13 @@ impl World {
 struct Guide<'a> {
     route: std::slice::Iter<'a, Leg>,
     leg: Option<&'a Leg>,
-    /// How long the current leg has taken, and the room it started in.
+    /// How long the current leg has taken, and how long it may take.
     seconds: f32,
+    limit: f32,
+    /// The room it started in, and whether it leads out of that by the door
+    /// that the figure is going through.
     room: usize,
+    out: bool,
 }
 
 impl<'a> Guide<'a> {
@@ -614,7 +672,9 @@ impl<'a> Guide<'a> {
             leg: route.next(),
             route,
             seconds: 0.0,
+            limit: 0.0,
             room: 0,
+            out: false,
         }
     }
 
@@ -622,8 +682,14 @@ impl<'a> Guide<'a> {
     fn step(&mut self, world: &mut World, dt: f32) -> Result<bool, String> {
         if world.passage.to.is_some() {
             // On the way out, the figure walks by itself.
+            let Passage { at, out, .. } = world.passage;
+            self.out = matches!(self.leg, Some(Leg::Walk(to)) if (*to - at).dot(out) > 0.0);
             world.step(Vec2::ZERO, dt);
             return Ok(true);
+        }
+        if world.here != self.room && !self.out {
+            // Carried out by its last steps: this leg begins here.
+            (self.room, self.seconds) = (world.here, 0.0);
         }
         let mut wanted = Vec2::ZERO;
         while let Some(leg) = self.leg {
@@ -642,7 +708,11 @@ impl<'a> Guide<'a> {
                 Leg::Walk(to) => {
                     let at = world.place().walker.body.at;
                     wanted = to - at;
-                    if self.seconds > 15.0 {
+                    if self.seconds == 0.0 {
+                        // Twice as long as it takes on a clear way.
+                        self.limit = 15.0 + 2.0 * wanted.length() / SPEED;
+                    }
+                    if self.seconds > self.limit {
                         return Err(format!(
                             "the figure cannot get to {:.2},{:.2} from {:.2},{:.2} in {}",
                             to.x,
@@ -652,7 +722,10 @@ impl<'a> Guide<'a> {
                             world.place().folder.display()
                         ));
                     }
-                    wanted.length() < 0.15 || world.here != self.room
+                    // Not yet there if there is still a door on the way.
+                    let mut doors = world.place().room.doors.iter();
+                    let there = wanted.length() < 0.15 && !doors.any(|d| d.crossed(at, to));
+                    there || world.here != self.room
                 }
             };
             if !done {
@@ -706,6 +779,13 @@ pub fn run(options: Options) -> Result<(), String> {
         world.choose(style)?;
     }
 
+    for leg in &options.route {
+        if let Leg::Style(n @ 1..) = leg {
+            if *n > world.styles.len() {
+                return Err(format!("--route: there is no style {n}"));
+            }
+        }
+    }
     if let Some(path) = &options.film {
         if path.as_os_str() == "-" {
             return film(&mut world, &options.route, std::io::stdout().lock());
@@ -934,6 +1014,9 @@ mod tests {
             "--room r --route 1,2",
             "--room r --film f",
             "--room r --film f --route 1;2",
+            "--room r --film f --route light",
+            "--room r --film f --route style:2",
+            "--room r --film f --route 1,2 --shot s.png",
         ] {
             assert!(parse(bad).is_err(), "accepted: {bad}");
         }
@@ -1012,10 +1095,15 @@ mod tests {
         assert!((1.05..1.2).contains(&high), "{high}");
     }
 
-    /// An empty 6 x 6 m floor, seen from the south-east like the demo room.
-    /// A 6 x 6 m floor without walls.
+    /// A 6 x 6 m floor without walls, seen from the south-east like the demo
+    /// room.
     fn floor() -> Room {
-        let corners = [(-3.0, 3.0), (3.0, 3.0), (3.0, -3.0), (-3.0, -3.0)];
+        floor_of(3.0)
+    }
+
+    fn floor_of(half: f32) -> Room {
+        let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        let corners = corners.map(|(x, z)| (x * half, z * half));
         let at = |v| FaceVertex {
             v,
             vt: None,
@@ -1070,19 +1158,20 @@ mod tests {
         }
     }
 
+    fn place(folder: &str, doors: Vec<Door>) -> Place {
+        let room = Room { doors, ..floor() };
+        Place {
+            folder: folder.into(),
+            walker: Walker::new(&room, None, None).unwrap(),
+            lights: Lights::new(&[], &[], None).unwrap(),
+            room,
+            painting: PathBuf::new(),
+            shown: None,
+        }
+    }
+
     /// Two rooms: the right door of /a is the left door of /b.
     fn world() -> World {
-        let place = |folder: &str, doors: Vec<Door>| {
-            let room = Room { doors, ..floor() };
-            Place {
-                folder: folder.into(),
-                walker: Walker::new(&room, None, None).unwrap(),
-                lights: Lights::new(&[], &[], None).unwrap(),
-                room,
-                painting: PathBuf::new(),
-                shown: None,
-            }
-        };
         World::new(vec![
             place("/a", vec![door("/b", 2.0)]),
             place("/b", vec![door("/a", -2.0)]),
@@ -1113,6 +1202,104 @@ mod tests {
             world.step(Vec2::ZERO, STEP);
         }
         assert!(!world.step(Vec2::ZERO, STEP), "keeps redrawing");
+    }
+
+    /// Follow the script `legs` to its end.
+    fn follow(world: &mut World, legs: &str) -> usize {
+        let legs: Vec<_> = legs.split(' ').map(|l| Leg::parse(l).unwrap()).collect();
+        let mut guide = Guide::new(&legs);
+        (0..5000)
+            .find(|_| !guide.step(world, STEP).unwrap())
+            .expect("the script does not end")
+    }
+
+    #[test]
+    fn a_script_goes_on_behind_a_door_that_its_last_step_ended_at() {
+        // The door is at x = 2. The figure ends a step a little early, and
+        // goes on a little before it turns.
+        for x in ["1.9", "1.97", "2.02", "2.1", "2.14", "2.3"] {
+            let mut world = world();
+            follow(&mut world, &format!("{x},-0.5 1,1"));
+            let at = world.place().walker.body.at;
+            assert!(at.distance(Vec2::new(1.0, -1.0)) < 0.3, "{x} ends at {at}");
+            let through = x.parse::<f32>().unwrap() > 2.0;
+            assert!(!through || world.here == 1, "{x} does not go through");
+        }
+        // Even if it stands so close to the door that it is as good as there.
+        let mut world = world();
+        world.places[0]
+            .walker
+            .appear(Vec2::new(1.95, 0.5), PI / 2.0);
+        follow(&mut world, "2.05,-0.5 wait:1");
+        assert_eq!(world.here, 1);
+    }
+
+    #[test]
+    fn a_script_waits_and_changes_the_light_and_the_style() {
+        let mut world = world();
+        let mood = |name: &str| Mood {
+            name: name.into(),
+            weights: vec![],
+            air: Air::default(),
+        };
+        world.places[0].lights = Lights::new(&[], &[mood("Day"), mood("Night")], None).unwrap();
+        world.styles = vec!["a-oil".into(), "b-ink".into()];
+        let frames = follow(&mut world, "wait:0.5 light style:2 wait:1");
+        assert!((88..=92).contains(&frames), "{frames} frames");
+        assert_eq!(world.title(), "Octo Render - Night - ink");
+    }
+
+    #[test]
+    fn a_script_has_time_for_a_long_way() {
+        let room = floor_of(13.0);
+        let mut world = world();
+        world.places[0].walker = Walker::new(&room, Some(Vec2::splat(-12.0)), None).unwrap();
+        world.places[0].room = room;
+        follow(&mut world, "12,-12");
+        assert!(world.place().walker.body.at.distance(Vec2::splat(12.0)) < 0.3);
+    }
+
+    #[test]
+    fn the_figure_walks_on_until_the_picture_is_dark() {
+        let mut world = world();
+        world.places[0].walker.appear(Vec2::new(1.0, 0.5), PI / 2.0);
+        let mut last = Vec2::ZERO;
+        while world.here == 0 {
+            last = world.place().walker.body.at;
+            // The key is let go at the door.
+            let key = if last.x < 2.0 { Vec2::X } else { Vec2::ZERO };
+            world.step(key, STEP);
+        }
+        assert!(last.x > 2.35, "stops at {last}");
+    }
+
+    #[test]
+    fn of_two_doors_between_the_same_rooms_the_opposite_one_leads_back() {
+        let doors = |to: &str| vec![door(to, -2.0), door(to, 2.0)];
+        let mut world = World::new(vec![place("/a", doors("/b")), place("/b", doors("/a"))]);
+        world.places[0].walker.appear(Vec2::new(1.0, 0.5), PI / 2.0);
+        while world.here == 0 {
+            let before = world.place().walker.body.at.x;
+            world.step(Vec2::X, STEP);
+            let after = world.places[0].walker.body.at.x;
+            assert!(after >= before, "turns around in the door");
+        }
+        let at = world.place().walker.body.at;
+        assert_eq!(at, Vec2::new(-1.65, 0.5));
+    }
+
+    #[test]
+    fn doors_that_lead_nowhere_or_not_back_stay_closed() {
+        let mut places = vec![
+            place("/a", vec![door("/b", 2.0), door("/gone", -2.0)]),
+            place("/b", vec![door("/a", -2.0), door("/c", 2.0)]),
+            place("/c", vec![]),
+        ];
+        let notes = close_doors(&mut places);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("/gone") && notes[1].contains("no door leads back"));
+        let open = places.iter().map(|p| p.room.doors.len());
+        assert_eq!(open.collect::<Vec<_>>(), [1, 1, 0]);
     }
 
     #[test]
@@ -1230,8 +1417,8 @@ mod tests {
     fn going_through_a_door_leads_to_the_one_that_leads_back() {
         let (mut walker, _) = walker();
         let doors = [door("/a", 2.0), door("/b", -2.0)];
-        assert!(arrival(&doors, Path::new("/c")).is_none());
-        let (at, heading, back) = arrival(&doors, Path::new("/b")).unwrap();
+        assert!(arrival(&doors, Path::new("/c"), Vec2::X).is_none());
+        let (at, heading, back) = arrival(&doors, Path::new("/b"), Vec2::X).unwrap();
         walker.appear(at, heading);
         assert_eq!(walker.body.at, Vec2::new(-1.65, 0.5));
         // Walking straight on goes into the room; turning back goes out.

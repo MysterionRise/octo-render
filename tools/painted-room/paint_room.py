@@ -12,8 +12,8 @@ flat colour loses the brush strokes.
 
 The first run downloads about 40 GB. A 1920x1080 painting then takes 7 to 8
 minutes on an M1 Max with 64 GB. Each painting is saved with a JSON file of its
-settings, so it can be made again. Check the result with
-export_passes.py --overlay.
+settings, so it can be made again. A painting that exists is kept unless
+--overwrite is given. Check the result with export_passes.py --overlay.
 
 The jobs file holds a prompt and a list of paintings. Each painting has a name
 and optionally:
@@ -256,8 +256,6 @@ def strokes(passes, size, render="colour.png", seed=7, brush=None):
     kept apart too, unless the render is one without sun.
     """
     out, padded, off = canvas(passes, size)
-    if unknown := set(brush or {}) - set(BRUSH):
-        raise SystemExit(f"error: unknown brush settings: {', '.join(sorted(unknown))}")
     b = {**BRUSH, **(brush or {})}
     accents = [rgb(code) for code in b["accents"]]
     paper = None if b["paper"] is None else rgb(b["paper"])
@@ -358,6 +356,58 @@ def colour(passes, size, render="colour.png"):
     return pad(flat.resize(out, Image.LANCZOS), padded, off)
 
 
+def underpainting(passes, job, size):
+    """What the model starts from, for one painting."""
+    kind, render = job.get("base_image", "brushwork"), job.get("render", "colour.png")
+    if kind == "colour":
+        return colour(passes, size, render)
+    if kind == "strokes":
+        return strokes(passes, size, render, brush=job.get("brush"))
+    return brushwork(passes, size, soft=kind == "brushwork-soft")
+
+
+def check(passes, spec):
+    """Stop on anything missing or misspelt, before the model is loaded."""
+    names = ["colour.png", "edges.png", "depth.png", "shadow.png", "ids.png", "normals.png"]
+    choices = {
+        "size": ("full", "half"),
+        "control": ("edges", "edges+shadow", "depth", "edges+depth"),
+        "base_image": ("strokes", "brushwork", "brushwork-soft", "colour"),
+    }
+    for job in spec["jobs"]:
+        who = f"error: painting '{job.get('name', '?')}'"
+        if "name" not in job or not (job.get("prompt") or spec.get("prompt")):
+            raise SystemExit(f"{who} needs a name and a prompt")
+        for option, allowed in choices.items():
+            if job.get(option, allowed[0]) not in allowed:
+                raise SystemExit(f"{who}: {option} must be one of {', '.join(allowed)}")
+        if unknown := set(job.get("brush") or {}) - set(BRUSH):
+            raise SystemExit(f"{who}: unknown brush settings: {', '.join(sorted(unknown))}")
+        names.append(job.get("render", "colour.png"))
+    missing = [
+        n for n in [*dict.fromkeys(names), "scene.json"] if not os.path.exists(f"{passes}/{n}")
+    ]
+    if missing:
+        hint = "; rooms.py writes colour-even.png" if "colour-even.png" in missing else ""
+        raise SystemExit(f"error: {passes} has no {', '.join(missing)}{hint}")
+    sizes = {n: Image.open(f"{passes}/{n}").size for n in dict.fromkeys(names)}
+    if len(set(sizes.values())) > 1:
+        listed = ", ".join(f"{n} {w}x{h}" for n, (w, h) in sizes.items())
+        raise SystemExit(f"error: the pictures in {passes} differ in size: {listed}")
+
+
+def without_existing(spec, out_dir):
+    """The jobs whose paintings are not there yet."""
+    jobs = []
+    for job in spec["jobs"]:
+        path = f"{out_dir}/{job['name']}.png"
+        if os.path.exists(path):
+            print(f"keeping {path}; --overwrite paints it again", flush=True)
+        else:
+            jobs.append(job)
+    return {**spec, "jobs": jobs}
+
+
 def free_memory(torch):
     gc.collect()
     if torch.backends.mps.is_available():
@@ -413,7 +463,7 @@ def paint(passes, spec, out_dir):
         digest = hashlib.sha256((BASE[1] + str(dtype) + p).encode()).hexdigest()
         return f"{cache}/{digest[:16]}.pt"
 
-    prompts = sorted({j.get("prompt", spec["prompt"]) for j in spec["jobs"]})
+    prompts = sorted({j.get("prompt") or spec["prompt"] for j in spec["jobs"]})
     missing = [p for p in prompts if not os.path.exists(key(p))]
     if missing:
         enc = ZImagePipeline.from_pretrained(base, transformer=None, vae=None, torch_dtype=dtype)
@@ -458,7 +508,7 @@ def paint(passes, spec, out_dir):
     print(f"loaded in {time.time() - t0:.0f} s", flush=True)
 
     for job in spec["jobs"]:
-        prompt, size = job.get("prompt", spec["prompt"]), job.get("size", "full")
+        prompt, size = job.get("prompt") or spec["prompt"], job.get("size", "full")
         steps, start, seed = job.get("steps", 8), job.get("start", 2), job.get("seed", 1)
         kind, scale = job.get("control", "edges+shadow"), job.get("scale", 0.8)
         base_img = job.get("base_image", "brushwork") if start else None
@@ -480,12 +530,7 @@ def paint(passes, spec, out_dir):
             )
             sched.set_timesteps(sigmas=sigmas, mu=mu, device="cpu")
             s = float(sched.sigmas[0])
-            if base_img == "colour":
-                base_rgb = colour(passes, size, render)
-            elif base_img == "strokes":
-                base_rgb = strokes(passes, size, render, brush=job.get("brush"))
-            else:
-                base_rgb = brushwork(passes, size, soft=base_img == "brushwork-soft")
+            base_rgb = underpainting(passes, job, size)
             x = torch.from_numpy(np.asarray(base_rgb, dtype=np.float32) / 127.5 - 1)
             x = x.permute(2, 0, 1)[None].to(device)
             with torch.no_grad():
@@ -506,7 +551,9 @@ def paint(passes, spec, out_dir):
         ).images[0]
         img = img.crop((ox, oy, ox + out[0], oy + out[1]))
         path = f"{out_dir}/{job['name']}.png"
-        img.save(path)
+        # Under its final name only once complete: a painting that exists is kept.
+        img.save(path + ".part", format="PNG")
+        os.replace(path + ".part", path)
         json.dump(
             {
                 "model": BASE,
@@ -541,7 +588,7 @@ def main():
         "--passes", default="room-passes", help="folder written by export_passes.py"
     )
     parser.add_argument(
-        "--jobs", default=f"{here}/demo-room-painting.json", help="prompt and settings"
+        "--jobs", help="prompt and settings (default: demo-room-painting.json of the kit)"
     )
     parser.add_argument(
         "--style",
@@ -553,26 +600,41 @@ def main():
         "--out", help="folder for the paintings (default: PASSES/paintings, or PASSES/styles)"
     )
     parser.add_argument(
-        "--guides-only", action="store_true", help="write the guide and base images, then stop"
+        "--guides-only",
+        action="store_true",
+        help="write the guides and the underpainting of each painting to PASSES/guides, then stop",
+    )
+    parser.add_argument(
+        "--overwrite", action="store_true", help="paint again what is already painted"
     )
     args = parser.parse_args()
-    folder = "style-tests" if args.half else "styles" if args.style else "paintings"
-    out = args.out or f"{args.passes}/{folder}"
+    if args.style is None and (args.half or args.room):
+        parser.error("--half and --room only work with --style")
+    if args.style is not None and args.jobs:
+        parser.error("--style and --jobs do not work together")
+    if args.style is not None:
+        room = args.room or os.path.basename(os.path.abspath(args.passes))
+        spec = style_spec(room, args.style, "half" if args.half else "full")
+    else:
+        with open(args.jobs or f"{here}/demo-room-painting.json") as f:
+            spec = json.load(f)
+    check(args.passes, spec)
     if args.guides_only:
+        # Not next to the paintings: the viewer takes every picture there for one.
+        out = args.out or f"{args.passes}/guides"
         os.makedirs(out, exist_ok=True)
         for kind in ("edges", "edges+shadow", "depth", "edges+depth"):
             guide(args.passes, kind, "full").save(f"{out}/guide-{kind}.png")
-        brushwork(args.passes, "full").save(f"{out}/base-brushwork.png")
-        brushwork(args.passes, "full", soft=True).save(f"{out}/base-brushwork-soft.png")
-        for render in ("colour.png", "colour-even.png"):
-            if os.path.exists(f"{args.passes}/{render}"):
-                strokes(args.passes, "full", render).save(f"{out}/base-strokes-{render}")
-    elif args.style:
-        room = args.room or os.path.basename(os.path.abspath(args.passes))
-        paint(args.passes, style_spec(room, args.style, "half" if args.half else "full"), out)
-    else:
-        with open(args.jobs) as f:
-            paint(args.passes, json.load(f), out)
+        for job in spec["jobs"]:
+            size = job.get("size", "full")
+            underpainting(args.passes, job, size).save(f"{out}/base-{job['name']}.png")
+        return
+    folder = "paintings" if args.style is None else "style-tests" if args.half else "styles"
+    out = args.out or f"{args.passes}/{folder}"
+    if not args.overwrite:
+        spec = without_existing(spec, out)
+    if spec["jobs"]:
+        paint(args.passes, spec, out)
 
 
 if __name__ == "__main__":

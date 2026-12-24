@@ -541,10 +541,10 @@ impl RoomRenderer {
         for (i, layer) in self.layers.iter().enumerate() {
             let weight = weights.get(i).copied().unwrap_or(Vec3::ONE);
             layer_weights[i] = (weight * layer.peak / 65535.0).extend(0.0).into();
-            // The average includes what falls on surfaces directly, which the
-            // figure gets from the sun or the lamp itself.
-            let direct = layer.sun.is_some() || !layer.lamps.is_empty();
-            ambient += layer.mean * weight * if direct { 0.5 } else { 1.0 };
+            // The average includes what falls on surfaces directly from a lamp,
+            // which the figure gets from the lamp itself.
+            let share = if layer.lamps.is_empty() { 1.0 } else { 0.5 };
+            ambient += layer.mean * weight * share;
             if let Some(sun) = layer.sun {
                 sun_layer = i as u32;
                 sun_light = sun * weight;
@@ -891,6 +891,34 @@ mod tests {
     const SIZE: u32 = 128;
     const PAINT: [u8; 4] = [200, 120, 80, 255];
 
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let gpu = pollster::block_on(octo_gpu::headless());
+        if gpu.is_none() {
+            eprintln!("no GPU here: skipping");
+        }
+        gpu
+    }
+
+    /// Needs no GPU, unlike the tests that draw.
+    #[test]
+    fn the_shaders_are_valid() {
+        use wgpu::naga::{front::wgsl, valid};
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../shaders");
+        let mut count = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let module = wgsl::parse_str(&text)
+                .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.emit_to_string(&text)));
+            let (flags, extras) = (valid::ValidationFlags::all(), valid::Capabilities::empty());
+            if let Err(e) = valid::Validator::new(flags, extras).validate(&module) {
+                panic!("{}: {}", path.display(), e.emit_to_string(&text));
+            }
+            count += 1;
+        }
+        assert!(count >= 5, "only {count} shaders");
+    }
+
     /// Looks along -Z at a 4 x 4 m view of a wall 3 m behind the origin.
     /// With `slab`, the right half is hidden by something 2 m in front of it.
     fn room(slab: bool, in_sun: bool) -> Room {
@@ -937,10 +965,7 @@ mod tests {
 
     /// Pixels that differ from the painting by more than rounding.
     fn changed(room: &Room, pose: Option<&FigurePose>) -> Option<Vec<(u32, u32, [u8; 3])>> {
-        let Some((device, queue)) = pollster::block_on(octo_gpu::headless()) else {
-            eprintln!("no GPU here: skipping");
-            return None;
-        };
+        let (device, queue) = gpu()?;
         let pixels = RoomRenderer::new(&device, &queue, room).render_to_pixels(
             &device,
             &queue,
@@ -970,7 +995,7 @@ mod tests {
 
     #[test]
     fn a_room_can_be_repainted() {
-        let Some((device, queue)) = pollster::block_on(octo_gpu::headless()) else {
+        let Some((device, queue)) = gpu() else {
             return;
         };
         let room = room(true, true);
@@ -1079,7 +1104,7 @@ mod tests {
 
     /// The room's picture under one weight, as brightness per pixel in 0..1.
     fn brightness(room: &Room, pose: Option<&FigurePose>, weight: f32) -> Option<Vec<f32>> {
-        let (device, queue) = pollster::block_on(octo_gpu::headless())?;
+        let (device, queue) = gpu()?;
         let renderer = RoomRenderer::new(&device, &queue, room);
         let frame = Frame {
             pose,
@@ -1164,14 +1189,166 @@ mod tests {
         assert!(with[i] < 0.6 * bare[i], "{} of {}", with[i], bare[i]);
     }
 
+    /// The open room with a red light from everywhere, a green sun, and a blue
+    /// lamp 1 m to the left and 2 m in front of the figure.
+    fn three_lights() -> Room {
+        let mut room = relit(Some(Vec3::new(-1.0, 0.9, 2.0)), Some(Vec3::ONE));
+        let both = room.layers.remove(0);
+        room.layers = [Vec3::X, Vec3::Y, Vec3::Z]
+            .into_iter()
+            .enumerate()
+            .map(|(i, colour)| {
+                let pixel = (colour * 65535.0).extend(65535.0).to_array();
+                LightLayer {
+                    pixels: pixel.map(|v| v as u16).repeat((SIZE * SIZE) as usize),
+                    mean: colour * 0.2,
+                    sun: both.sun.filter(|_| i == 1).map(|v| v * colour),
+                    lamps: if i == 2 { both.lamps.clone() } else { vec![] },
+                    ..both.clone()
+                }
+            })
+            .collect();
+        room
+    }
+
+    /// The light in each pixel of `room`, but for a common factor.
+    fn light_in(room: &Room, frame: &Frame) -> Option<Vec<Vec3>> {
+        let (device, queue) = gpu()?;
+        let renderer = RoomRenderer::new(&device, &queue, room);
+        let pixels = renderer.render_to_pixels(&device, &queue, frame);
+        let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
+        let paint = Vec3::from_array([PAINT[0], PAINT[1], PAINT[2]].map(linear));
+        let light = |p: &[u8]| Vec3::from_array([p[0], p[1], p[2]].map(linear)) / paint;
+        Some(pixels.chunks_exact(4).map(light).collect())
+    }
+
+    fn pixel(x: f32, y: f32) -> usize {
+        let scale = SIZE as f32 / 4.0;
+        (((3.0 - y) * scale) as u32 * SIZE + ((x + 2.0) * scale) as u32) as usize
+    }
+
+    #[test]
+    fn every_light_has_its_own_picture_and_strength() {
+        let room = three_lights();
+        for on in 0..8_u32 {
+            let weights =
+                [0, 1, 2].map(|i| Vec3::splat((on >> i & 1) as f32 * (0.05 + 0.05 * i as f32)));
+            let frame = Frame {
+                weights: &weights,
+                ..Default::default()
+            };
+            let Some(light) = light_in(&room, &frame) else {
+                return;
+            };
+            let light = light[pixel(0.5, 1.0)];
+            let sum = light.element_sum().max(1e-6);
+            let wanted = Vec3::new(weights[0].x, weights[1].y, weights[2].z);
+            let wanted = wanted / wanted.element_sum().max(1e-6);
+            let off = (light / sum - wanted).abs().max_element();
+            assert!(off < 0.03, "{light} for {weights:?}");
+        }
+    }
+
+    #[test]
+    fn the_figure_keeps_each_light_from_its_own_places() {
+        let room = three_lights();
+        let pose = FigurePose::default();
+        let frame = |pose| Frame {
+            pose,
+            weights: &[Vec3::ONE; 3],
+            ..Default::default()
+        };
+        let Some(bare) = light_in(&room, &frame(None)) else {
+            return;
+        };
+        let with = light_in(&room, &frame(Some(&pose))).unwrap();
+        // What is left of the sun and the lamp, next to the light from
+        // everywhere. The sun's shadow falls to the left, the lamp's to the
+        // right.
+        let left = |x: f32, y: f32| {
+            let [with, bare] = [&with, &bare].map(|p| p[pixel(x, y)] / p[pixel(x, y)].x);
+            with / bare
+        };
+        let (sun, lamp) = (left(-0.9, 0.9), left(1.5, 0.9));
+        assert!(sun.y < 0.3 && sun.z > 0.9, "in the sun's shadow: {sun}");
+        assert!(lamp.z < 0.6 && lamp.y > 0.9, "in the lamp's: {lamp}");
+    }
+
+    #[test]
+    fn a_wall_keeps_the_sun_layer_from_the_figure() {
+        let mut room = three_lights();
+        let chest = |room: &Room| {
+            let pose = FigurePose::default();
+            let frame = Frame {
+                pose: Some(&pose),
+                weights: &[Vec3::ONE; 3],
+                ..Default::default()
+            };
+            Some(light_in(room, &frame)?[pixel(0.02, 1.2)])
+        };
+        let Some(open) = chest(&room) else {
+            return;
+        };
+        let wall = half_open().blockout;
+        room.blockout = wall;
+        for v in &mut room.blockout.vertices {
+            v.x += 4.0; // now past the way to the sun
+        }
+        let shaded = chest(&room).unwrap();
+        let share = (shaded.y / shaded.x) / (open.y / open.x);
+        assert!(share < 0.8, "{shaded} behind a wall, {open} without");
+    }
+
+    #[test]
+    fn a_dark_picture_hides_the_weather_too() {
+        let mut room = relit(None, None);
+        room.weather = vec![octo_asset::room::Weather {
+            falling: Falling::Snow,
+            space: Space {
+                low: Vec3::new(-2.0, -1.0, -2.0),
+                high: Vec3::new(2.0, 3.0, 0.0),
+            },
+        }];
+        let pose = FigurePose::default();
+        let average = |fade: f32| {
+            let frame = Frame {
+                pose: Some(&pose),
+                fade,
+                air: Air {
+                    snow: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let light = light_in(&room, &frame)?;
+            Some(light.iter().map(|l| l.x).sum::<f32>() / light.len() as f32)
+        };
+        let Some(bright) = average(1.0) else {
+            return;
+        };
+        let half = average(0.5).unwrap() / bright;
+        assert!((0.45..0.55).contains(&half), "{half} of the light");
+        assert_eq!(average(0.0), Some(0.0));
+    }
+
     /// How much brighter each pixel is with something in the air, in 0..1.
     fn with_air(room: &Room, air: Air) -> Option<Vec<f32>> {
-        let (device, queue) = pollster::block_on(octo_gpu::headless())?;
+        with_air_at(room, air, 3.0, None)
+    }
+
+    fn with_air_at(
+        room: &Room,
+        air: Air,
+        time: f32,
+        pose: Option<&FigurePose>,
+    ) -> Option<Vec<f32>> {
+        let (device, queue) = gpu()?;
         let renderer = RoomRenderer::new(&device, &queue, room);
         let picture = |air: Air| {
             let frame = Frame {
                 air,
-                time: 3.0,
+                time,
+                pose,
                 ..Default::default()
             };
             renderer.render_to_pixels(&device, &queue, &frame)
@@ -1227,6 +1404,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_kind_of_weather_has_its_own_place() {
+        let weather = |falling, low: [f32; 3], high: [f32; 3]| octo_asset::room::Weather {
+            falling,
+            space: Space {
+                low: low.into(),
+                high: high.into(),
+            },
+        };
+        let mut room = relit(None, None);
+        room.weather = vec![
+            weather(Falling::Rain, [-2.0, -1.0, -2.0], [-0.8, 3.0, 0.0]),
+            weather(Falling::Snow, [0.8, -1.0, -2.0], [2.0, 3.0, 0.0]),
+            // In the middle of a column of pixels, since a drop is thinner than one.
+            weather(Falling::Drip, [0.1094, 0.0, 0.0], [0.1094, 2.0, 0.0]),
+        ];
+        let (rain, snow) = (
+            Air {
+                rain: 1.0,
+                ..Default::default()
+            },
+            Air {
+                snow: 1.0,
+                ..Default::default()
+            },
+        );
+        let wet = |air: Air, time: f32| {
+            let change = with_air_at(&room, air, time, None)?;
+            let changed = change.iter().enumerate().filter(|(_, v)| v.abs() > 0.02);
+            Some(changed.map(|(i, _)| column(i)).collect::<Vec<_>>())
+        };
+        let Some(flakes) = wet(snow, 3.0) else {
+            return;
+        };
+        assert!(flakes.len() > 40, "{} pixels of snow", flakes.len());
+        assert!(flakes.iter().all(|&x| x > 0.5), "it snows where it rains");
+        // The drop falls for 0.64 seconds. This camera cannot see its ring.
+        for (time, falling) in [(0.3, true), (0.55, true), (1.4, false)] {
+            let drops = wet(rain, time).unwrap();
+            let drip = drops.iter().filter(|x| (**x - 0.1).abs() < 0.3).count();
+            assert_eq!(drip > 0, falling, "{drip} pixels of the drip at {time} s");
+            assert!(drops.iter().all(|&x| x < 0.5), "it rains where it snows");
+        }
+    }
+
+    #[test]
+    fn a_lamp_glows_in_the_haze_of_its_own_room() {
+        let haze = Air {
+            haze: 1.0,
+            ..Default::default()
+        };
+        let glow = |x: f32| {
+            let mut room = relit(Some(Vec3::new(x, 1.0, 0.0)), None);
+            room.inside = Some(Space {
+                low: Vec3::new(-0.5, -1.0, -3.0),
+                high: Vec3::new(2.0, 3.0, 2.8),
+            });
+            Some(with_air(&room, haze)?.into_iter().fold(0.0, f32::max))
+        };
+        let Some(inside) = glow(1.0) else {
+            return;
+        };
+        assert!(inside > 0.02, "no glow: {inside}");
+        assert!(glow(-1.0).unwrap() < 1e-3, "the lamp next door glows");
+    }
+
+    #[test]
+    fn the_figure_stands_in_the_sunbeams() {
+        let haze = Air {
+            haze: 1.0,
+            ..Default::default()
+        };
+        let room = half_open();
+        let Some(empty) = with_air(&room, haze) else {
+            return;
+        };
+        let with = with_air_at(&room, haze, 3.0, Some(&FigurePose::default())).unwrap();
+        // Here the wall is in the sun, but not all of the air in front of it.
+        let sum = |glow: &[f32]| {
+            let rows = (0..10).map(|i| 0.7 + 0.05 * i as f32);
+            rows.map(|y| glow[pixel(-0.45, y)]).sum::<f32>()
+        };
+        let share = sum(&with) / sum(&empty);
+        assert!(share < 0.85, "{share} of the beam is left");
+    }
+
     /// The sun shines in from behind the viewer, past a wall that covers the
     /// left half of the picture 2.9 m in front of the figure.
     fn half_open() -> Room {
@@ -1253,9 +1516,20 @@ mod tests {
             haze: 1.0,
             ..Default::default()
         };
-        let Some(glow) = with_air(&half_open(), air) else {
+        let mut room = half_open();
+        let Some(glow) = with_air(&room, air) else {
             return;
         };
+        // In a room that ends 1.5 m earlier, a quarter less of the way is hazy.
+        room.inside.as_mut().unwrap().low.z = -1.5;
+        let shorter = with_air(&room, air).unwrap();
+        let sum = |glow: &[f32]| {
+            (0..20)
+                .map(|i| glow[pixel(1.5, 0.05 * i as f32)])
+                .sum::<f32>()
+        };
+        let share = sum(&shorter) / sum(&glow);
+        assert!((0.6..0.9).contains(&share), "haze outside: {share}");
         let near = |x: f32, y: f32| {
             let row = ((3.0 - y) * 32.0) as usize;
             let pixels = (0..SIZE as usize).map(|i| (row * SIZE as usize) + i);
@@ -1297,7 +1571,7 @@ mod tests {
 
     #[test]
     fn the_window_shows_the_picture_between_black_bars() {
-        let Some((device, queue)) = pollster::block_on(octo_gpu::headless()) else {
+        let Some((device, queue)) = gpu() else {
             return;
         };
         let mut room = room(false, true);

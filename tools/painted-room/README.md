@@ -51,7 +51,9 @@ VIRTUAL_ENV=.venv-paint uv pip install torch diffusers==0.43.0 transformers acce
 .venv-paint/bin/python tools/painted-room/paint_room.py --passes room-passes
 ```
 
-The prompt and settings are in `demo-room-painting.json`; the script's header explains them. For your own room, copy that file, change the prompt and pass it with `--jobs`. The underpainting `"base_image": "strokes"` takes its colours from the render, so it works for any room. The demo room's own, `"brushwork"`, picks them by object name (`STROKES` in the script). Look at either with `--guides-only` first.
+The prompt and settings are in `demo-room-painting.json`; the script's header explains them. For your own room, copy that file, change the prompt and pass it with `--jobs`. The underpainting `"base_image": "strokes"` takes its colours from the render, so it works for any room. The demo room's own, `"brushwork"`, picks them by object name (`STROKES` in the script). Add `--guides-only` to write the underpainting of each painting to the folder `guides` without loading the model, and look at those first.
+
+A painting that already exists is kept. `--overwrite` paints it again.
 
 The underpainting sets the style much more than the prompt does: the model keeps to the strokes it is given, and naming a style in the prompt alone changes very little. `brush` in a job changes the strokes: their length, width, number, curl and colour, and whether lines are drawn around everything. The script lists all settings under `BRUSH`.
 
@@ -117,7 +119,7 @@ blender --background --python tools/painted-room/rooms.py -- --room glasshouse -
 cargo run --release -p octo-app -- --room rooms/lounge --relight
 ```
 
-The rooms are connected: walk through a door, and the figure comes out in the next room. L changes the light. `--relight` shows `painting.png` in each room's folder, or else the first of its styles, or else the evenly lit render `colour-even.png`.
+The rooms are connected: walk through a door, and the figure comes out in the next room. A door to a room that has not been exported yet stays closed. L changes the light. `--relight` shows `painting.png` in each room's folder, or else the first of its styles, or else the evenly lit render `colour-even.png`.
 
 ### Styles
 
@@ -131,9 +133,9 @@ The rooms are connected: walk through a door, and the figure comes out in the ne
 .venv-paint/bin/python tools/painted-room/paint_room.py --passes rooms/lounge --style all --half
 ```
 
-The viewer finds all paintings in the `styles` folders. The keys 1 to 9 switch between them in the order of their names, 0 goes back to the painting of the start, and `--style loose-oil` starts in one. The chosen style stays when the figure goes to another room.
+The viewer finds all paintings in the `styles` folders. The keys 1 to 9 switch between them in the order of their names, 0 goes back to each room's own painting, and `--style loose-oil` starts in one. The chosen style stays when the figure goes to another room.
 
-To add a style, add it to `styles.json`: `opening` and `look` are the start and the end of the prompt, and the rest are settings for `paint_room.py`. To add a room, add its description under the name of its folder.
+To add a style, add it to `styles.json`: `opening` and `look` are the start and the end of the prompt, and the rest are settings for `paint_room.py`. To add a room, build it in `rooms.py`, which writes the evenly lit render that the styles start from, and add its description to `styles.json` under the name of its folder.
 
 Besides the passes above, the script writes these files:
 
@@ -149,7 +151,16 @@ Besides the passes above, the script writes these files:
 - **Haze:** the sun's beams are added up along each line of sight, using a shadow map of the whole room. Light that comes in over the cut-away walls is left out, as if there were a ceiling.
 - **Rain, snow and dust:** these are 3D specks, hidden by the painting's depth like the figure. Dust shows only where the sun reaches it.
 
-Check such a painting with `--overlay painting.png --even`.
+`--skip-colour` leaves out the light layers and `colour-even.png` as well, and removes those of an earlier export.
+
+Check a painting of these rooms with `--even`:
+
+```bash
+blender --background --python tools/painted-room/export_passes.py -- \
+  --out rooms/lounge --overlay rooms/lounge/styles/a-loose-oil.png --even
+```
+
+Busy or flat styles can match every outline and still get "too soft or too busy to confirm", because their many edges match shifted outlines almost as well. The palette knife, swirling, gouache, ink wash and fauvist styles do so in some of the rooms. Compare `overlay.png` by eye for those. Pastel misses the pass mark in all three rooms.
 
 ## Walking around the painted room
 

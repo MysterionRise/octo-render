@@ -43,6 +43,7 @@ import os
 import struct
 import sys
 import time
+import traceback
 import zlib
 
 import bpy
@@ -64,6 +65,16 @@ def script_args():
     if os.path.basename(sys.argv[0]).endswith(".py"):
         return sys.argv[1:]
     return []
+
+
+def run(main):
+    """Run a script's `main`. Blender ends with exit code 0 after an error in a
+    script, so say it here."""
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
 
 
 def parse_args(argv):
@@ -626,6 +637,10 @@ def export(args):
     if not hit.any():
         sys.exit("error: the camera sees no geometry")
 
+    # Written again last, so that an export that stops half-way cannot be used.
+    if os.path.exists(out("scene.json")):
+        os.remove(out("scene.json"))
+
     near, far = float(depth[hit].min()), float(depth[hit].max())
     span = max(far - near, 1e-6)
     depth16 = np.zeros(depth.shape, dtype=np.uint16)
@@ -799,4 +814,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run(main)

@@ -585,6 +585,30 @@ mod tests {
     }
 
     #[test]
+    fn in_a_corner_the_figure_stops_for_good() {
+        let map = map_of(&only(flat(2.0, 0.0)));
+        for degrees in (5..90).step_by(5) {
+            let direction = Vec2::from_angle((degrees as f32).to_radians());
+            for start in [Vec2::ZERO, Vec2::new(1.2, 0.0), Vec2::new(0.3, 1.1)] {
+                let mut body = Body::new(start, 0.0);
+                let mut stood = false;
+                for i in 0..600 {
+                    body.walk(direction, Some(&map), 1.0 / 60.0);
+                    let still = i > 60 && body.velocity == Vec2::ZERO;
+                    let what = format!("at {degrees} degrees from {start}, frame {i}: {body:?}");
+                    assert!(still || !stood, "sets off again {what}");
+                    assert!(still || i < 420, "still walks {what}");
+                    stood = still;
+                }
+                // It does not follow a wall that it walks nearly straight at.
+                let short = body.at.min_element() < 1.6;
+                let diagonal = (30..=60).contains(&degrees);
+                assert!(!diagonal || !short, "stops short of the corner: {body:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_figure_goes_up_to_a_wall_and_stops_there() {
         let map = map_of(&room(1.0));
         let mut body = Body::new(Vec2::new(0.0, 1.8), PI);

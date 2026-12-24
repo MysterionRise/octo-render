@@ -10,8 +10,9 @@ front, so all three fit together as one building seen from one direction.
 
     blender --background --python tools/painted-room/rooms.py -- --room lounge --out rooms/lounge
 
-Every other option is passed on to export_passes.py, which writes the passes.
-It also writes the room's light in layers; see export_light.
+The other options are those of export_passes.py, which writes the passes, except
+--demo-room. The script also writes the room's light in layers; see
+export_light. With --overlay it checks a painting of the room instead.
 """
 
 import argparse
@@ -170,7 +171,7 @@ class Prop:
         faces = []
         for i in range(4):
             j = (i + 1) % 4
-            faces += [(0, 2 + j, 2 + i), (1, 2 + i, 2 + j)]
+            faces += [(0, 2 + i, 2 + j), (1, 2 + j, 2 + i)]
         return self._part([base, tip, *ring], faces, material)
 
     def build(self, scene):
@@ -367,14 +368,20 @@ class Room:
         """Where rain or snow falls, or a "drip" from `high` down to `low`."""
         self.weather.append({"falls": kind, "low": low, "high": high})
 
-    def falls_outside(self, kind, wall, depth=2.4):
-        """Rain or snow behind a wall, to be seen through its windows."""
+    def falls_outside(self, kind, *walls, depth=2.4):
+        """Rain or snow behind the walls, to be seen through their windows.
+
+        The view goes on past the back corner behind either wall, so the space
+        behind the corner is filled too, once.
+        """
         near = self.thickness + 0.05
-        if wall == "north":
-            low, high = (-self.x, self.y + near), (self.x + 1.0, self.y + depth)
-        else:
-            low, high = (-self.x - depth, -self.y - 1.0), (-self.x - near, self.y)
-        self.falls(kind, (*low, GROUND), (*high, HEIGHT))
+        if "north" in walls:
+            low, high = (-self.x - depth, self.y + near), (self.x, self.y + depth)
+            self.falls(kind, (*low, GROUND), (*high, HEIGHT))
+        if "west" in walls:
+            corner = near if "north" in walls else depth
+            low, high = (-self.x - depth, -self.y), (-self.x - near, self.y + corner)
+            self.falls(kind, (*low, GROUND), (*high, HEIGHT))
 
     def door(self, to, at, out, width=1.1):
         """A figure that crosses the line at `at` in the direction `out` goes to
@@ -886,8 +893,7 @@ def glasshouse(scene):
     room.sky((0.55, 0.70, 0.95), 0.42)
     room.door("lounge", (3.4, -1.9), (1, 0))
     room.falls("snow", (-room.x, -room.y, 0), (room.x, room.y, HEIGHT))
-    room.falls_outside("snow", "north")
-    room.falls_outside("snow", "west")
+    room.falls_outside("snow", "north", "west")
     room.mood("Morning", dict(snow=0.25, haze=0.8, dust=0.4))
     room.mood("Snowfall", dict(snow=1.0), sun=0.1, sky=1.7)
     room.mood("Dusk", dict(snow=0.4, haze=0.7), sun=(0.55, 0.16, 0.07), sky=(0.30, 0.34, 0.62))
@@ -1016,13 +1022,27 @@ def describe_room(room, title):
     return {"title": title, "doors": room.doors, "inside": inside, "weather": room.weather}
 
 
+def remove_old_light(folder):
+    """An export that stops half-way must not pass for a complete one, with new
+    passes next to the light of an older room."""
+    for name in os.listdir(folder) if os.path.isdir(folder) else ():
+        ours = name in ("room.json", "lights.json", "colour-even.png")
+        if ours or (name.startswith("light-") and name.endswith(".png")):
+            os.remove(os.path.join(folder, name))
+
+
 def main():
     parser = argparse.ArgumentParser(prog="rooms.py", add_help=False)
     parser.add_argument("--room", choices=ROOMS, required=True)
     ours, rest = parser.parse_known_args(kit.script_args())
+    args = kit.parse_args(rest)
+    if args.demo_room:
+        sys.exit("error: --demo-room is an option of export_passes.py")
+    if args.overlay:
+        sys.exit(0 if kit.overlay(args) else 1)
     scene = bpy.context.scene
     room = ROOMS[ours.room](scene)
-    args = kit.parse_args(rest)
+    remove_old_light(args.out)
     kit.export(args)
     with open(os.path.join(args.out, "room.json"), "w") as f:
         json.dump(describe_room(room, TITLES[ours.room]), f, indent=2)
@@ -1032,4 +1052,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    kit.run(main)

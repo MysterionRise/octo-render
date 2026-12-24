@@ -43,10 +43,8 @@ const TURN: f32 = 3.2;
 /// takes up a turn. Without these, it follows every bump of a wall.
 const FOLLOW: f32 = 7.0;
 const TWIST: f32 = 60.0;
-/// The share of the way that a wall has to leave open to be followed, and how
-/// much more it takes to set off again after stopping there.
+/// The share of its full speed below which it stops at what is in the way.
 const OPEN: f32 = 0.35;
-const REOPEN: f32 = 0.2;
 
 /// The body of a figure that is walked around a room.
 #[derive(Clone, Debug)]
@@ -57,10 +55,8 @@ pub struct Body {
     /// How fast it turns, in radians per second.
     spin: f32,
     direction: Vec2,
-    /// Whether it has walked in `direction`, and whether it stopped there
-    /// because there is no way on.
+    /// Whether it has walked in `direction`.
     walked: bool,
-    stopped: bool,
 }
 
 impl Body {
@@ -73,7 +69,6 @@ impl Body {
             spin: 0.0,
             direction: Vec2::ZERO,
             walked: false,
-            stopped: false,
         }
     }
 
@@ -85,14 +80,14 @@ impl Body {
         let direction = direction.normalize_or_zero();
         let (way, pace) = map.map_or((Some(direction), 1.0), |map| map.way(self.at, direction));
         if direction != self.direction {
-            (self.direction, self.walked, self.stopped) = (direction, false, false);
+            (self.direction, self.walked) = (direction, false);
         }
-        self.stopped = pace < if self.stopped { OPEN + REOPEN } else { OPEN };
+        let stopped = pace < OPEN;
         self.walked |= self.velocity.length() > 0.2 * SPEED;
 
         let (mut wanted, mut spin) = (0.0, 0.0);
         if direction != Vec2::ZERO {
-            let to = way.filter(|_| !self.stopped).unwrap_or(direction);
+            let to = way.filter(|_| !stopped).unwrap_or(direction);
             let mut off = turn(self.heading, to.x.atan2(to.y));
             // Face what is in the way, but do not turn back to it at the end
             // of a wall.
@@ -105,7 +100,7 @@ impl Body {
             } else {
                 spin = (off * FOLLOW.min(1.0 / dt)).clamp(-TURN, TURN);
             }
-            if !self.stopped {
+            if !stopped {
                 wanted = SPEED * pace * (off.cos() + 0.1).clamp(0.0, 1.0);
             }
         }
@@ -125,7 +120,8 @@ impl Body {
             self.at = next;
         }
         let speed = speed.min((along / dt).max(speed - BRAKE * dt));
-        self.velocity = if speed > 0.02 {
+        // The first of many short frames adds less than this.
+        self.velocity = if speed.max(wanted) > 0.02 {
             ahead * speed
         } else {
             Vec2::ZERO
@@ -440,6 +436,26 @@ mod tests {
             }
         }
         poses
+    }
+
+    #[test]
+    fn a_body_walks_as_far_on_any_display() {
+        for hz in [30.0, 60.0, 144.0, 360.0, 1000.0] {
+            let mut body = Body::new(Vec2::ZERO, 0.0);
+            for _ in 0..(2.0 * hz) as usize {
+                body.walk(Vec2::Y, None, 1.0 / hz);
+            }
+            // Two seconds, less what it takes to get up to speed.
+            assert!(
+                (body.at.y - 2.64).abs() < 0.04,
+                "{} m at {hz} Hz",
+                body.at.y
+            );
+            for _ in 0..hz as usize {
+                body.walk(Vec2::ZERO, None, 1.0 / hz);
+            }
+            assert_eq!(body.velocity, Vec2::ZERO, "still moving at {hz} Hz");
+        }
     }
 
     fn plans() -> Vec<Vec<(f32, Vec2)>> {

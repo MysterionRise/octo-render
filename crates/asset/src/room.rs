@@ -206,6 +206,7 @@ pub struct LightLayer {
     pub pixels: Vec<u16>,
     pub peak: f32,
     /// The average over the room, for the light that comes from all around.
+    /// Where the sun shines directly does not count for the sun's own layer.
     pub mean: Vec3,
     /// How unsteadily it burns, as a share of its brightness.
     pub flicker: f32,
@@ -521,13 +522,18 @@ fn paint_shadows(
     (out, average)
 }
 
-/// Read `lights.json`, using `open` to read the picture of each layer.
+/// Read `lights.json`, using `open` to read the picture of each layer. `lit`
+/// is not 0 where the sun reaches a pixel.
 fn load_lights(
     text: &str,
+    lit: &[u8],
     open: impl Fn(&str) -> Result<image::DynamicImage, String>,
 ) -> Result<(Vec<LightLayer>, Vec<Mood>), String> {
     let file: LightsFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let lamps: usize = file.layers.iter().map(|l| l.lamps.len()).sum();
+    if file.layers.is_empty() {
+        return Err("there are no light layers".into());
+    }
     if file.layers.len() > MAX_LAYERS || lamps > MAX_LAMPS {
         return Err(format!(
             "{} light layers with {lamps} lamps; at most {MAX_LAYERS} and {MAX_LAMPS} are supported",
@@ -542,14 +548,21 @@ fn load_lights(
     let mut layers = Vec::new();
     for entry in &file.layers {
         let name = &entry.name;
-        if !(entry.peak.is_finite() && entry.peak >= 0.0 && entry.flicker.is_finite()) {
+        let fine = entry.peak.is_finite() && entry.peak >= 0.0;
+        if !(fine && (0.0..=1.0).contains(&entry.flicker)) {
             return Err(format!("light layer '{name}' has a bad peak or flicker"));
         }
-        let pixels = open(&entry.file)?.into_rgba16().into_raw();
+        let picture = open(&entry.file)?;
+        if picture.color().bytes_per_pixel() / picture.color().channel_count() != 2 {
+            return Err(format!("'{}' is not a 16-bit picture", entry.file));
+        }
+        let pixels = picture.into_rgba16().into_raw();
         let (mut sum, mut count) = (glam::DVec3::ZERO, 0.0);
-        for p in pixels.chunks_exact(4).filter(|p| p[0] | p[1] | p[2] > 0) {
-            sum += glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
-            count += 1.0;
+        for (p, lit) in pixels.chunks_exact(4).zip(lit) {
+            if p[0] | p[1] | p[2] > 0 && !(entry.sun.is_some() && *lit > 0) {
+                sum += glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                count += 1.0;
+            }
         }
         let lamps = entry.lamps.iter().map(|lamp| {
             Ok(Lamp {
@@ -579,6 +592,21 @@ fn load_lights(
                 mood.name
             ));
         }
+        let Air {
+            haze,
+            dust,
+            rain,
+            snow,
+        } = mood.air;
+        if [haze, dust, rain, snow]
+            .iter()
+            .any(|v| !(0.0..=1.0).contains(v))
+        {
+            return Err(format!(
+                "mood '{}' has haze, dust, rain or snow outside 0 to 1",
+                mood.name
+            ));
+        }
         let weight = |layer: &LightLayer| match mood.weights.get(&layer.name) {
             Some(&v) => light(v, &mood.name),
             None => Ok(Vec3::ONE),
@@ -589,7 +617,7 @@ fn load_lights(
             air: mood.air,
         });
     }
-    if moods.is_empty() && !layers.is_empty() {
+    if moods.is_empty() {
         moods.push(Mood {
             name: "As rendered".into(),
             weights: vec![Vec3::ONE; layers.len()],
@@ -729,7 +757,7 @@ pub fn load_room(passes: &Path, painting: &Path, relight: bool) -> Result<Room, 
         let path = passes.join("lights.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-        (layers, moods) = load_lights(&text, |file| sized(&passes.join(file)))
+        (layers, moods) = load_lights(&text, &lit, |file| sized(&passes.join(file)))
             .map_err(|e| format!("'{}': {e}", path.display()))?;
         // The sun is a layer of its own here, so nothing has to be repainted.
         (vec![0; painting.len()], Vec3::ONE)
@@ -903,12 +931,13 @@ mod tests {
         );
     }
 
-    /// Every layer's picture is one lit and one black pixel.
+    /// Every layer's picture is a bright, a black and a dim pixel, of which the
+    /// sun reaches the first two.
     fn lights(text: &str) -> Result<(Vec<LightLayer>, Vec<Mood>), String> {
-        load_lights(text, |_| {
-            let pixels = vec![65535, 32768, 0, 65535, 0, 0, 0, 65535];
-            let picture = image::ImageBuffer::from_raw(2, 1, pixels).unwrap();
-            Ok(image::DynamicImage::ImageRgba16(picture))
+        load_lights(text, &[255, 255, 0], |_| {
+            let pixels = [[65535, 32768, 0], [0, 0, 0], [6554, 0, 0]].concat();
+            let picture = image::ImageBuffer::from_raw(3, 1, pixels).unwrap();
+            Ok(image::DynamicImage::ImageRgb16(picture))
         })
     }
 
@@ -920,8 +949,10 @@ mod tests {
              "lamps": [{"at": [1, 2, 3], "strength": [0.5, 0.4, 0.3]}]}],
             "moods": [{"name": "Night", "weights": {"sun": [0, 0, 0.5]}, "air": {"rain": 0.5}}]}"#;
         let (layers, moods) = lights(text).unwrap();
-        // Black pixels are outside the room and do not count.
-        assert!(layers[0].mean.distance(Vec3::new(2.0, 1.0, 0.0)) < 1e-3);
+        // Black pixels are outside the room and do not count, and neither does
+        // direct sunlight.
+        assert!(layers[0].mean.distance(Vec3::new(0.2, 0.0, 0.0)) < 1e-3);
+        assert!(layers[1].mean.distance(Vec3::new(0.55, 0.25, 0.0)) < 1e-3);
         assert_eq!(layers[0].sun, Some(Vec3::new(3.0, 2.0, 1.0)));
         assert_eq!(layers[1].lamps[0].at, Vec3::new(1.0, 3.0, -2.0));
         assert_eq!(moods[0].weights, [Vec3::new(0.0, 0.0, 0.5), Vec3::ONE]);
@@ -938,6 +969,7 @@ mod tests {
         let lamp = r#"{"at": [0, 0, 0], "strength": [1, 1, 1]}"#;
         let bad = [
             r#"{"layers": 3}"#.to_string(),
+            r#"{"layers": []}"#.to_string(),
             format!(r#"{{"layers": [{}]}}"#, [layer; MAX_LAYERS + 1].join(",")),
             format!(
                 r#"{{"layers": [{{"name": "l", "file": "a", "peak": 1.0, "lamps": [{}]}}]}}"#,
@@ -957,6 +989,16 @@ mod tests {
         for text in bad {
             assert!(lights(&text).is_err(), "accepted: {text}");
         }
+        for (flicker, air) in [("0.2", "0.5"), ("40", "0"), ("0", "9e99"), ("0", "-0.1")] {
+            let text = format!(
+                r#"{{"layers": [{{"name": "sky", "file": "a", "peak": 1, "flicker": {flicker}}}],
+                "moods": [{{"name": "m", "weights": {{}}, "air": {{"haze": {air}}}}}]}}"#
+            );
+            assert_eq!(lights(&text).is_ok(), air == "0.5", "{text}");
+        }
+        let plain = format!(r#"{{"layers": [{layer}]}}"#);
+        let coarse = load_lights(&plain, &[0], |_| Ok(image::DynamicImage::new_rgb8(1, 1)));
+        assert!(coarse.unwrap_err().contains("16-bit"));
     }
 
     #[test]
