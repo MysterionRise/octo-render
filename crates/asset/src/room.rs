@@ -81,6 +81,11 @@ pub struct Room {
     /// The space between the walls, floor and (missing) ceiling, if known.
     pub inside: Option<Space>,
     pub weather: Vec<Weather>,
+    /// Four numbers per pixel, if there are light layers: which object it
+    /// shows, which way that faces, whether it is water, and which of the
+    /// doors it belongs to, counted from 1. Strokes of light stay on a surface
+    /// that has the same numbers.
+    pub surfaces: Vec<u8>,
 }
 
 /// An upright box.
@@ -111,6 +116,8 @@ pub struct Weather {
 pub struct Air {
     /// Makes the light itself visible.
     pub haze: f32,
+    /// Hides what is far away and close to the ground.
+    pub fog: f32,
     /// Specks that show where the sun shines.
     pub dust: f32,
     pub rain: f32,
@@ -122,6 +129,7 @@ impl Air {
         let mix = |a: f32, b: f32| a + (b - a) * t;
         Air {
             haze: mix(self.haze, to.haze),
+            fog: mix(self.fog, to.fog),
             dust: mix(self.dust, to.dust),
             rain: mix(self.rain, to.rain),
             snow: mix(self.snow, to.snow),
@@ -143,6 +151,8 @@ pub struct Door {
     pub at: Vec2,
     pub out: Vec2,
     pub width: f32,
+    /// The names of objects that one can click on to go there: a boat, say.
+    pub by: Vec<String>,
 }
 
 impl Door {
@@ -161,6 +171,8 @@ struct RoomFile {
     doors: Vec<DoorEntry>,
     inside: Option<SpaceEntry>,
     weather: Vec<WeatherEntry>,
+    /// The names of the objects that are water.
+    water: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +207,8 @@ struct DoorEntry {
     at: [f32; 2],
     out: [f32; 2],
     width: f32,
+    #[serde(default)]
+    by: Vec<String>,
 }
 
 /// What one light, or a group of them, adds to the room. 1.0 is as bright as
@@ -270,6 +284,15 @@ struct Scene {
     camera: Camera,
     sun: Option<Sun>,
     depth: DepthRange,
+    #[serde(default)]
+    ids: Ids,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Ids {
+    /// Names by colour, like "#f25555".
+    objects: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -594,16 +617,17 @@ fn load_lights(
         }
         let Air {
             haze,
+            fog,
             dust,
             rain,
             snow,
         } = mood.air;
-        if [haze, dust, rain, snow]
+        if [haze, fog, dust, rain, snow]
             .iter()
             .any(|v| !(0.0..=1.0).contains(v))
         {
             return Err(format!(
-                "mood '{}' has haze, dust, rain or snow outside 0 to 1",
+                "mood '{}' has haze, fog, dust, rain or snow outside 0 to 1",
                 mood.name
             ));
         }
@@ -634,6 +658,31 @@ struct Surroundings {
     doors: Vec<Door>,
     inside: Option<Space>,
     weather: Vec<Weather>,
+    water: Vec<String>,
+}
+
+/// Which surface every pixel shows, for `Room::surfaces`. `ids` and `normals`
+/// are the passes, and `water` has the colours of objects that are water.
+fn surfaces(
+    ids: &[u8],
+    normals: &[u8],
+    water: &[[u8; 3]],
+    doors: &HashMap<[u8; 3], u8>,
+) -> Vec<u8> {
+    let mut numbers = HashMap::from([([0; 3], 0)]);
+    let pixels = ids.chunks_exact(3).zip(normals.chunks_exact(3));
+    pixels
+        .flat_map(|(id, normal)| {
+            let id = [id[0], id[1], id[2]];
+            let next = numbers.len() as u8;
+            let number = *numbers.entry(id).or_insert(next);
+            // Two bits per axis tell flat sides from each other and leave
+            // round things in one piece.
+            let facing = normal.iter().fold(0, |code, n| code << 2 | n >> 6);
+            let door = doors.get(&id).copied().unwrap_or(0);
+            [number, facing, water.contains(&id) as u8, door]
+        })
+        .collect()
 }
 
 /// Read `room.json`. `folder` is the room's own; the others are next to it.
@@ -653,6 +702,7 @@ fn load_surroundings(text: &str, folder: &Path) -> Result<Surroundings, String> 
                 at: Vec2::new(entry.at[0], -entry.at[1]),
                 out,
                 width: entry.width,
+                by: entry.by.clone(),
             }),
             _ => Err(format!("the door to '{}' leads nowhere", entry.to)),
         }
@@ -671,6 +721,7 @@ fn load_surroundings(text: &str, folder: &Path) -> Result<Surroundings, String> 
             .iter()
             .map(weather)
             .collect::<Result<_, String>>()?,
+        water: file.water,
         title: file.title,
     })
 }
@@ -778,6 +829,32 @@ pub fn load_room(passes: &Path, painting: &Path, relight: bool) -> Result<Room, 
         Err(e) => return Err(format!("cannot read '{}': {e}", path.display())),
     };
 
+    let surfaces = if relight {
+        let colour = |name: &String| {
+            let found = scene.ids.objects.iter().find(|(_, n)| *n == name);
+            let colour =
+                found.and_then(|(c, _)| u32::from_str_radix(c.strip_prefix('#')?, 16).ok());
+            let [_, r, g, b] = colour
+                .ok_or_else(|| format!("'{}': there is no object '{name}'", path.display()))?
+                .to_be_bytes();
+            Ok::<_, String>([r, g, b])
+        };
+        let water: Vec<_> = surroundings
+            .water
+            .iter()
+            .map(colour)
+            .collect::<Result<_, _>>()?;
+        let mut doors = HashMap::new();
+        for (door, number) in surroundings.doors.iter().zip(1..) {
+            for name in &door.by {
+                doors.insert(colour(name)?, number);
+            }
+        }
+        surfaces(&ids, &normals, &water, &doors)
+    } else {
+        Vec::new()
+    };
+
     let obj = passes.join("blockout.obj");
     let blockout = load_obj(&obj.to_string_lossy())
         .map_err(|e| format!("cannot read '{}': {e}", obj.display()))?;
@@ -798,12 +875,31 @@ pub fn load_room(passes: &Path, painting: &Path, relight: bool) -> Result<Room, 
         doors: surroundings.doors,
         inside: surroundings.inside,
         weather: surroundings.weather,
+        surfaces,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surfaces_tell_objects_sides_and_water_apart() {
+        let (wall, pond) = ([200, 90, 90], [90, 90, 200]);
+        let ids = [[0; 3], wall, wall, pond, wall].concat();
+        let (up, east) = ([128, 255, 128], [255, 128, 128]);
+        // The third pixel is off by one step, as in a rounded picture.
+        let normals = [[128; 3], up, [129, 254, 128], up, east].concat();
+        let doors = HashMap::from([(wall, 2)]);
+        let found = surfaces(&ids, &normals, &[pond], &doors);
+        let of = |i: usize| &found[i * 4..i * 4 + 4];
+        assert_eq!(of(0)[0], 0);
+        assert_eq!(of(1), of(2));
+        assert_ne!(of(1), of(4), "two sides of the wall");
+        assert_ne!(of(1)[0], of(3)[0]);
+        assert_eq!([1, 3, 4].map(|i| of(i)[2]), [0, 1, 0]);
+        assert_eq!([0, 1, 3].map(|i| of(i)[3]), [0, 2, 0]);
+    }
 
     fn camera(projection: &str) -> Camera {
         // Looks along Blender's +Y from (1, -5, 2), with an off-centre frame.

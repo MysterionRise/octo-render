@@ -1,13 +1,14 @@
 //! Draws a painted room with one 3D figure in it.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use octo_asset::room::{Air, Falling, LightLayer, Room, Space, MAX_LAMPS, MAX_LAYERS, MAX_WEATHER};
 use octo_gpu::GpuTexture;
 use wgpu::util::DeviceExt;
 
-use crate::figure;
+use crate::figure::{self, Mark};
 use crate::framebuffer::Framebuffer;
+use crate::look::{Look, LookUniforms, PLAIN};
 use crate::mesh::{GpuMesh, Vertex};
 use crate::shadow::{ShadowPass, ShadowUniforms};
 
@@ -57,6 +58,7 @@ struct RoomUniforms {
     whole_light: [[f32; 4]; 4],
     air_low: [f32; 4],
     air_high: [f32; 4],
+    mark: [f32; 4],
     falls: [FallUniforms; MAX_FALLS],
 }
 
@@ -114,6 +116,8 @@ pub use crate::figure::FigurePose;
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
     pub pose: Option<&'a FigurePose>,
+    /// How the figure is painted.
+    pub look: &'a Look,
     /// How strong each light layer is; missing ones are 1.
     pub weights: &'a [Vec3],
     /// 1 shows the room and 0 is black, for going from room to room.
@@ -122,16 +126,21 @@ pub struct Frame<'a> {
     pub air: Air,
     /// Moves what is in the air, in seconds.
     pub time: f32,
+    /// A mark on the floor where the figure is going, as x and z, and how
+    /// strong it is, from 0 to 1.
+    pub mark: (Vec2, f32),
 }
 
 impl Default for Frame<'_> {
     fn default() -> Self {
         Frame {
             pose: None,
+            look: &PLAIN,
             weights: &[],
             fade: 1.0,
             air: Air::default(),
             time: 0.0,
+            mark: (Vec2::ZERO, 0.0),
         }
     }
 }
@@ -147,8 +156,10 @@ pub struct RoomRenderer {
     depth_view: wgpu::TextureView,
     backdrop: wgpu::RenderPipeline,
     figure: wgpu::RenderPipeline,
+    outline: wgpu::RenderPipeline,
     specks: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
+    look: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     // One shadow map each, because a figure must shade the painting without
     // the room's own shadows, which are already painted in.
@@ -243,7 +254,23 @@ impl RoomRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let look = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Look Uniforms"),
+            size: std::mem::size_of::<LookUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
+        let buffer = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -258,17 +285,14 @@ impl RoomRenderer {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Room Layout"),
             entries: &[
+                buffer(0),
+                buffer(9),
+                // The outline of the figure asks for its size, to be some pixels
+                // wide.
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+                    ..texture(1, float)
                 },
-                texture(1, float),
                 texture(2, float),
                 texture(3, float),
                 // The specks of dust look up in the vertex shader whether they
@@ -282,6 +306,7 @@ impl RoomRenderer {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ..texture(8, wgpu::TextureSampleType::Depth)
                 },
+                texture(10, wgpu::TextureSampleType::Uint),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -301,6 +326,13 @@ impl RoomRenderer {
             ],
         });
         let light_layers = layer_texture(device, queue, (width, height), &room.layers);
+        // Without surfaces, a stroke of light may lie anywhere.
+        let (size, surfaces): (_, &[u8]) = match room.surfaces.as_slice() {
+            [] => ((1, 1), &[0; 4]),
+            data => ((width, height), data),
+        };
+        let format = wgpu::TextureFormat::Rgba8Uint;
+        let surfaces = data_texture(device, queue, size, format, surfaces);
         let views = [
             &painting.view,
             &depth,
@@ -312,6 +344,10 @@ impl RoomRenderer {
             binding: 0,
             resource: uniforms.as_entire_binding(),
         }];
+        entries.push(wgpu::BindGroupEntry {
+            binding: 9,
+            resource: look.as_entire_binding(),
+        });
         entries.extend(
             views
                 .iter()
@@ -332,6 +368,10 @@ impl RoomRenderer {
         entries.push(wgpu::BindGroupEntry {
             binding: 7,
             resource: wgpu::BindingResource::TextureView(&light_layers),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 10,
+            resource: wgpu::BindingResource::TextureView(&surfaces),
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Room Bind Group"),
@@ -407,8 +447,18 @@ impl RoomRenderer {
             "Room Figure",
             "vs_figure",
             "fs_figure",
-            &[Vertex::layout()],
+            &[Vertex::layout(), Mark::layout()],
             Some(wgpu::Face::Back),
+            wgpu::CompareFunction::Less,
+            None,
+        );
+        // The far side of a figure that is a little thicker shows all around it.
+        let outline = pipeline(
+            "Room Figure Outline",
+            "vs_outline",
+            "fs_outline",
+            &[Vertex::layout(), Mark::layout()],
+            Some(wgpu::Face::Front),
             wgpu::CompareFunction::Less,
             None,
         );
@@ -456,8 +506,10 @@ impl RoomRenderer {
             depth_view,
             backdrop,
             figure,
+            outline,
             specks,
             uniforms,
+            look,
             bind_group,
             figure_shadow,
             room_shadow,
@@ -589,13 +641,32 @@ impl RoomRenderer {
             whole_light: self.whole_light.to_cols_array_2d(),
             air_low: space.low.extend(frame.air.haze).into(),
             air_high: space.high.extend(frame.time).into(),
+            mark: [frame.mark.0.x, frame.mark.0.y, frame.mark.1, frame.air.fog],
             falls,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        let look = LookUniforms::from(frame.look);
+        queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
 
-        let mesh = pose.map(|p| {
-            let (vertices, indices) = figure::build(p);
-            GpuMesh::from_buffers(device, &vertices, &indices)
+        let body = pose.map(|p| figure::build(p, &frame.look.shape));
+        let mesh = body
+            .as_ref()
+            .map(|b| GpuMesh::from_buffers(device, &b.vertices, &b.indices));
+        let extra = |label, contents, usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let marks = body.as_ref().map(|b| {
+            let contents = bytemuck::cast_slice(&b.marks);
+            extra("Figure Marks", contents, wgpu::BufferUsages::VERTEX)
+        });
+        let outlined = body.as_ref().filter(|_| frame.look.outline > 0.0).map(|b| {
+            let contents = bytemuck::cast_slice(&b.outlined);
+            let buffer = extra("Figure Outline", contents, wgpu::BufferUsages::INDEX);
+            (buffer, b.outlined.len() as u32)
         });
         let meshes: Vec<&GpuMesh> = mesh.iter().collect();
         let shadow = |model: Mat4| ShadowUniforms {
@@ -631,11 +702,17 @@ impl RoomRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_pipeline(&self.backdrop);
         pass.draw(0..3, 0..1);
-        if let Some(mesh) = &mesh {
+        if let (Some(mesh), Some(marks)) = (&mesh, &marks) {
             pass.set_pipeline(&self.figure);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, marks.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            if let Some((indices, count)) = &outlined {
+                pass.set_pipeline(&self.outline);
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*count, 0, 0..1);
+            }
         }
         pass.set_pipeline(&self.specks);
         for (first, fall) in (0..).step_by(PER_FALL as usize).zip(&self.falls) {
@@ -845,6 +922,14 @@ impl PresentPass {
         }
     }
 
+    /// The pixel of the picture at `position` in the window. Next to the
+    /// picture, that is outside it.
+    pub fn pixel(&self, position: Vec2, window: (u32, u32)) -> Vec2 {
+        let (x, y, w, h) = fit(self.picture, window);
+        let size = Vec2::new(self.picture.0 as f32, self.picture.1 as f32);
+        (position - Vec2::new(x, y)) / Vec2::new(w, h) * size
+    }
+
     pub fn render(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -885,6 +970,7 @@ fn fit(picture: (u32, u32), window: (u32, u32)) -> (f32, f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::Strokes;
     use octo_asset::room::RoomCamera;
     use octo_core::{FaceVertex, Model};
 
@@ -960,6 +1046,7 @@ mod tests {
             doors: vec![],
             inside: None,
             weather: vec![],
+            surfaces: vec![],
         }
     }
 
@@ -1126,6 +1213,304 @@ mod tests {
         let levels = [0.1, 0.5, 1.0, 3.0].map(|w| brightness(&room, None, w).unwrap()[0]);
         assert!(levels.windows(2).all(|w| w[0] < w[1]), "{levels:?}");
         assert!(levels[3] < 1.0, "strong light burns the paint out");
+    }
+
+    /// The figure in this look, `x` metres to the right of the middle.
+    fn in_look(look: &Look, x: f32) -> Option<Vec<[u8; 3]>> {
+        let (device, queue) = gpu()?;
+        let renderer = RoomRenderer::new(&device, &queue, &relit(None, None));
+        let pose = FigurePose {
+            position: Vec3::X * x,
+            ..FigurePose::default()
+        };
+        let frame = Frame {
+            pose: Some(&pose),
+            look,
+            ..Default::default()
+        };
+        let pixels = renderer.render_to_pixels(&device, &queue, &frame);
+        Some(pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
+    /// The share of pixels that differ clearly.
+    fn difference(a: &[[u8; 3]], b: &[[u8; 3]]) -> f32 {
+        let far = |(p, q): &(&[u8; 3], &[u8; 3])| (0..3).any(|k| p[k].abs_diff(q[k]) > 12);
+        a.iter().zip(b).filter(far).count() as f32 / a.len() as f32
+    }
+
+    #[test]
+    fn every_look_paints_the_figure_differently() {
+        let Some(plain) = in_look(&PLAIN, 0.0) else {
+            return;
+        };
+        let mut seen = vec![("plain", plain)];
+        for look in &crate::look::LOOKS {
+            let picture = in_look(look, 0.0).unwrap();
+            for (name, other) in &seen {
+                let share = difference(&picture, other);
+                assert!(share > 0.02, "{:?} is like {name}: {share}", look.styles);
+            }
+            seen.push((look.styles[0], picture));
+        }
+    }
+
+    #[test]
+    fn brush_marks_and_facets_move_with_the_figure() {
+        // 16 pixels to the right in a picture of 4 m, away from the shadow
+        // around the feet.
+        let step = 16;
+        let metres = step as f32 * 4.0 / SIZE as f32;
+        for style in ["monet", "cubist", "cubist-bold", "matisse", "starry"] {
+            // The strokes of light on the room stay where they are.
+            let look = &Look {
+                light: PLAIN.light,
+                ..*Look::of(style)
+            };
+            let Some(here) = in_look(look, 0.0) else {
+                return;
+            };
+            let there = in_look(look, metres).unwrap();
+            let rows = here
+                .chunks_exact(SIZE as usize)
+                .zip(there.chunks_exact(SIZE as usize));
+            let changed: f32 = rows
+                .map(|(a, b)| difference(&a[..SIZE as usize - step], &b[step..]))
+                .sum();
+            assert!(changed / (SIZE as f32) < 0.002, "{style}: {changed}");
+        }
+    }
+
+    const PAINTERS: [&str; 10] = [
+        "monet",
+        "turner",
+        "cubist",
+        "cubist-bold",
+        "gauguin",
+        "modigliani",
+        "flowing-dabs",
+        "matisse",
+        "starry",
+        "arles",
+    ];
+
+    /// The room without the figure, in this look.
+    fn empty_in_look(room: &Room, look: &Look, air: Air, time: f32) -> Option<Vec<[u8; 3]>> {
+        let (device, queue) = gpu()?;
+        let frame = Frame {
+            look,
+            air,
+            time,
+            ..Default::default()
+        };
+        let pixels =
+            RoomRenderer::new(&device, &queue, room).render_to_pixels(&device, &queue, &frame);
+        Some(pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
+    /// Two walls side by side, with light on the left one only.
+    fn lit_and_dark() -> Room {
+        let mut room = relit(None, None);
+        let left = |i: usize| (i as u32 % SIZE) < SIZE / 2;
+        for (i, light) in room.layers[0].pixels.chunks_exact_mut(4).enumerate() {
+            light.fill(if left(i) { 65535 } else { 0 });
+        }
+        room.surfaces = (0..(SIZE * SIZE) as usize)
+            .flat_map(|i| [if left(i) { 1 } else { 2 }, 1, 0, 0])
+            .collect();
+        room
+    }
+
+    #[test]
+    fn strokes_of_light_end_where_their_surface_does() {
+        let (walls, mut one_wall) = (lit_and_dark(), lit_and_dark());
+        one_wall.surfaces.clear();
+        let spilt = |room: &Room, style: &str| {
+            let mut look = *Look::of(style);
+            if let Strokes::Planes(size) = &mut look.light.strokes {
+                // A whole plane does not fit in this small picture.
+                *size = 24.0;
+            }
+            let picture = empty_in_look(room, &look, Air::default(), 0.0)?;
+            let dark = picture.iter().enumerate().filter(|(i, _)| column(*i) > 0.0);
+            Some(dark.filter(|(_, p)| p.iter().any(|&v| v > 2)).count())
+        };
+        for style in PAINTERS {
+            let Some(over) = spilt(&walls, style) else {
+                return;
+            };
+            assert_eq!(over, 0, "{style}: light on the dark wall");
+            // On one wall the edge of the light is painted, not ruled.
+            assert!(spilt(&one_wall, style).unwrap() > 20, "{style}: no strokes");
+        }
+    }
+
+    #[test]
+    fn only_water_moves() {
+        let mut room = relit(None, None);
+        let wet = |i: usize| i as u32 / SIZE >= SIZE / 2;
+        room.surfaces = (0..(SIZE * SIZE) as usize)
+            .flat_map(|i| [1, 1, u8::from(wet(i)), 0])
+            .collect();
+        for style in PAINTERS.into_iter().chain(["loose-oil"]) {
+            let at = |time| empty_in_look(&room, Look::of(style), Air::default(), time);
+            let Some(before) = at(1.0) else {
+                return;
+            };
+            let after = at(4.0).unwrap();
+            let moved = |water: bool| {
+                let pairs = before.iter().zip(&after).enumerate();
+                pairs
+                    .filter(|(i, (a, b))| wet(*i) == water && a != b)
+                    .count()
+            };
+            assert_eq!(moved(false), 0, "{style}: dry paint moves");
+            assert_eq!(moved(true) > 100, style != "loose-oil", "{style}");
+        }
+    }
+
+    #[test]
+    fn each_painter_has_their_own_light_and_weather() {
+        let mut lit = relit(Some(Vec3::new(0.8, 1.0, -2.0)), None);
+        for (i, light) in lit.layers[0].pixels.chunks_exact_mut(4).enumerate() {
+            light.fill((65535.0 * (column(i) + 2.0) / 4.0) as u16);
+        }
+        let stormy = |falling| {
+            let mut room = relit(None, None);
+            room.weather = vec![octo_asset::room::Weather {
+                falling,
+                space: Space {
+                    low: Vec3::new(-2.0, -1.0, -2.0),
+                    high: Vec3::new(2.0, 3.0, 0.0),
+                },
+            }];
+            room
+        };
+        let (rainy, snowy) = (stormy(Falling::Rain), stormy(Falling::Snow));
+        let rain = Air {
+            rain: 1.0,
+            ..Default::default()
+        };
+        let snow = Air {
+            snow: 1.0,
+            ..Default::default()
+        };
+        // Both Cubists break the light into planes, only of another size.
+        for (what, room, air, least) in [
+            ("light", &lit, Air::default(), 0.02),
+            ("rain", &rainy, rain, 0.01),
+            ("snow", &snowy, snow, 0.01),
+        ] {
+            let mut pictures = vec![];
+            for style in PAINTERS.into_iter().chain(["loose-oil"]) {
+                let Some(picture) = empty_in_look(room, Look::of(style), air, 3.0) else {
+                    return;
+                };
+                pictures.push((style, picture));
+            }
+            for (i, (a, first)) in pictures.iter().enumerate() {
+                for (b, second) in &pictures[..i] {
+                    let share = difference(first, second);
+                    assert!(share > least, "{what} of {a} and {b}: {share}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_on_the_floor_shows_where_the_figure_goes() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        // The view from above of a floor at y = 0.
+        let mut room = relit(None, None);
+        let eye = Vec3::Y * 10.0;
+        room.camera.view_proj = Mat4::orthographic_rh(-2.0, 2.0, -2.0, 2.0, 1.0, 21.0)
+            * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::NEG_Z);
+        (room.camera.eye, room.camera.forward) = (eye, Vec3::NEG_Y);
+        room.depth.fill(room.camera.ndc_depth(10.0));
+        let renderer = RoomRenderer::new(&device, &queue, &room);
+        // The figure stands in a corner, out of the way.
+        let pose = FigurePose {
+            position: Vec3::new(-1.5, 0.0, -1.5),
+            ..FigurePose::default()
+        };
+        for style in PAINTERS.into_iter().chain(["loose-oil"]) {
+            let picture = |strength: f32| -> Vec<[u8; 3]> {
+                let frame = Frame {
+                    pose: Some(&pose),
+                    look: Look::of(style),
+                    mark: (Vec2::new(1.0, 0.5), strength),
+                    ..Default::default()
+                };
+                let pixels = renderer.render_to_pixels(&device, &queue, &frame);
+                pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect()
+            };
+            let (bare, marked) = (picture(0.0), picture(1.0));
+            let mut count = 0;
+            for (i, (a, b)) in bare.iter().zip(&marked).enumerate() {
+                if (0..3).any(|k| a[k].abs_diff(b[k]) > 12) {
+                    count += 1;
+                    let z = ((i as u32 / SIZE) as f32 + 0.5) * 4.0 / SIZE as f32 - 2.0;
+                    let off = Vec2::new(column(i), z).distance(Vec2::new(1.0, 0.5));
+                    assert!(off < 0.3, "{style}: {off} m from the goal");
+                }
+            }
+            assert!(count > 25, "{style}: only {count} pixels");
+        }
+    }
+
+    #[test]
+    fn a_painting_with_its_own_light_stays_as_it_is_in_every_look() {
+        for style in PAINTERS {
+            let (room, look) = (room(true, true), Look::of(style));
+            let Some(picture) = empty_in_look(&room, look, Air::default(), 2.0) else {
+                return;
+            };
+            let far = |p: &[u8; 3]| (0..3).any(|k| p[k].abs_diff(PAINT[k]) > 1);
+            assert!(!picture.iter().any(far), "{style}");
+        }
+    }
+
+    #[test]
+    fn outlines_surround_the_figure_only_in_looks_that_have_them() {
+        // How much of the picture the figure takes up.
+        let size = |look: &Look| {
+            let picture = in_look(look, 0.0)?;
+            Some(difference(&picture, &vec![picture[0]; picture.len()]))
+        };
+        let look = Look::of("matisse");
+        let Some(with) = size(look) else {
+            return;
+        };
+        let without = size(&Look {
+            outline: 0.0,
+            ..*look
+        })
+        .unwrap();
+        assert!(with > without + 0.01, "{with} against {without}");
+    }
+
+    #[test]
+    fn mist_lets_the_painting_show_through_the_figure() {
+        let look = Look::of("turner");
+        let Some(misty) = in_look(look, 0.0) else {
+            return;
+        };
+        let clear = in_look(&Look { mist: 0.0, ..*look }, 0.0).unwrap();
+        // The corner is bare wall, and the middle column goes up the figure.
+        let wall = misty[0].map(f32::from);
+        let away = |picture: &[[u8; 3]]| -> f32 {
+            let column = (40..90).map(|y| picture[y * SIZE as usize + SIZE as usize / 2]);
+            column
+                .map(|p| {
+                    (0..3)
+                        .map(|k| (f32::from(p[k]) - wall[k]).abs())
+                        .sum::<f32>()
+                })
+                .sum()
+        };
+        let (misty, clear) = (away(&misty), away(&clear));
+        assert!(misty < 0.8 * clear, "{misty} against {clear}");
     }
 
     #[test]
@@ -1446,6 +1831,84 @@ mod tests {
             let drip = drops.iter().filter(|x| (**x - 0.1).abs() < 0.3).count();
             assert_eq!(drip > 0, falling, "{drip} pixels of the drip at {time} s");
             assert!(drops.iter().all(|&x| x < 0.5), "it rains where it snows");
+        }
+    }
+
+    #[test]
+    fn fog_lies_on_the_ground_and_hides_what_is_far_away() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        // A slope that rises to the right, seen from above.
+        let mut room = relit(None, None);
+        room.inside = Some(Space {
+            low: Vec3::new(-2.0, 0.0, -2.0),
+            high: Vec3::new(2.0, 3.0, 2.0),
+        });
+        let eye = Vec3::Y * 10.0;
+        room.camera.view_proj = Mat4::orthographic_rh(-2.0, 2.0, -2.0, 2.0, 1.0, 21.0)
+            * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::NEG_Z);
+        (room.camera.eye, room.camera.forward) = (eye, Vec3::NEG_Y);
+        let height = |i: usize| (column(i) + 2.0) * 0.75;
+        for i in 0..room.depth.len() {
+            // The upper quarter shows nothing at all.
+            let empty = i < room.depth.len() / 4;
+            room.depth[i] = if empty {
+                1.0
+            } else {
+                room.camera.ndc_depth(10.0 - height(i))
+            };
+        }
+        // The same room with a dark and with a light painting.
+        let renderers = [60, 170].map(|grey| {
+            room.painting = [grey, grey, grey, 255].repeat(room.depth.len());
+            RoomRenderer::new(&device, &queue, &room)
+        });
+        for style in PAINTERS.into_iter().chain(["loose-oil"]) {
+            let mut look = *Look::of(style);
+            // The picture is small.
+            match &mut look.light.strokes {
+                Strokes::Planes(size) => *size = 9.0,
+                Strokes::Dabs(length, width, _) => (*length, *width) = (8.0, 4.0),
+                _ => {}
+            }
+            let pictures = |fog: f32| {
+                let frame = Frame {
+                    air: Air {
+                        fog,
+                        ..Default::default()
+                    },
+                    look: &look,
+                    ..Default::default()
+                };
+                renderers
+                    .each_ref()
+                    .map(|r| r.render_to_pixels(&device, &queue, &frame))
+            };
+            let (clear, foggy) = (pictures(0.0), pictures(1.0));
+            // How much of the painting still shows where `part` is true: what
+            // is left of the difference between the two.
+            let left = |part: &dyn Fn(usize) -> bool| {
+                let sum = |[dark, light]: &[Vec<u8>; 2]| {
+                    let pixels = (0..room.depth.len()).filter(|&i| part(i));
+                    let off = |i: usize| light[i * 4].abs_diff(dark[i * 4]) as f32;
+                    pixels.map(off).sum::<f32>()
+                };
+                sum(&foggy) / sum(&clear)
+            };
+            let seen = |i: usize| room.depth[i] < 1.0;
+            let low = left(&|i| seen(i) && height(i) < 0.8);
+            let high = left(&|i| seen(i) && height(i) > 2.2);
+            println!("{style}: {low} below, {high} above");
+            assert!(low < 0.85 * high, "{style}: {low} below, {high} above");
+            assert!(high < 0.95, "{style}: {high} above");
+            // And there is fog around the room, where there was nothing.
+            let sum = |picture: &[u8]| {
+                let pixels = (0..room.depth.len()).filter(|&i| !seen(i));
+                pixels.map(|i| picture[i * 4] as f32).sum::<f32>()
+            };
+            let beyond = (sum(&foggy[0]) - sum(&clear[0])) / (room.depth.len() / 4) as f32;
+            assert!(beyond > 1.0, "{style}: {beyond} around the room");
         }
     }
 

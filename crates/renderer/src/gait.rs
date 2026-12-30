@@ -15,11 +15,22 @@ const CYCLE: f32 = 1.35;
 /// Share of the cycle that each foot spends on the floor.
 const STANCE: f32 = 0.6;
 /// How far in front of the hip the heel lands.
-const REACH: f32 = 0.29;
+const REACH: f32 = 0.293;
 /// How far a foot may be from its place under the hip while standing.
 const SETTLED: f32 = 0.03;
 /// How far to its own side of the other foot a foot lands, at least.
 const APART: f32 = 0.13;
+/// How far a foot may point outwards and inwards from the way the body faces.
+/// Beyond that, it turns on its ball with the heel up, or the leg would twist.
+const TOE_OUT: f32 = 0.70;
+const TOE_IN: f32 = 0.35;
+/// How far the heel tips up for that, and how fast.
+const TIPPED: f32 = 0.16;
+const TIP_SPEED: f32 = 3.0;
+/// How far beside the body a foot may stay before the steps get quicker, and
+/// how much quicker they get. More than this looks like pattering.
+const ASIDE: f32 = 0.18;
+const HASTE: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug)]
 struct Foot {
@@ -29,20 +40,53 @@ struct Foot {
     /// The ankle now; it moves while the foot rolls.
     ankle: Vec3,
     pitch: f32,
+    /// How far the heel is tipped up to turn on the ball of the foot.
+    tipped: f32,
     /// Where the foot left the floor, while it is in the air.
     left: Option<(Vec3, f32, f32)>,
 }
 
+impl Foot {
+    /// Where the ankle is when the foot is on the floor with this pitch.
+    fn on_floor(&self, pitch: f32) -> Vec3 {
+        let (roll, y) = rolled(pitch);
+        let place = self.ground + ahead(self.heading) * roll;
+        Vec3::new(place.x, y, place.y)
+    }
+
+    /// Turn on the floor so that the leg is not twisted under a body that faces
+    /// `heading`. `side` is -1 for the left foot and 1 for the right one.
+    fn pivot(&mut self, heading: f32, side: f32, dt: f32) {
+        let twist = turn(heading, self.heading) * side;
+        let to = twist.clamp(-TOE_IN, TOE_OUT);
+        let turning = (twist - to).abs() > 1e-4;
+        let tip = if turning { TIPPED } else { 0.0 };
+        self.tipped += (tip - self.tipped).clamp(-TIP_SPEED * dt, TIP_SPEED * dt);
+        if !turning {
+            return;
+        }
+        let heading = heading + to * side;
+        // On the heel while the toe is still up, and on the ball after that.
+        if self.pitch <= FLAT + 0.01 {
+            let ball = FOOT * FLAT.cos();
+            self.ground += (ahead(self.heading) - ahead(heading)) * ball;
+        }
+        self.heading = heading;
+    }
+}
+
 /// Metres per second that the body gains or loses in a second.
-const PUSH_OFF: f32 = 6.0;
+pub const PUSH_OFF: f32 = 6.0;
 /// The same when something is in the way.
 const BRAKE: f32 = 12.0;
 /// How fast the body turns at most, in radians per second.
-const TURN: f32 = 3.2;
+const TURN: f32 = 2.6;
 /// How fast it turns for every radian that it is off its way, and how fast it
 /// takes up a turn. Without these, it follows every bump of a wall.
 const FOLLOW: f32 = 7.0;
 const TWIST: f32 = 60.0;
+/// The share of its full speed that it keeps in a right-angled turn.
+const CORNER: f32 = 0.2;
 /// The share of its full speed below which it stops at what is in the way.
 const OPEN: f32 = 0.35;
 
@@ -76,9 +120,28 @@ impl Body {
     /// body always walks the way it faces, and slows down to turn: legs that go
     /// sideways cross each other. It follows the walls of `map`, if any.
     pub fn walk(&mut self, direction: Vec2, map: Option<&WalkMap>, dt: f32) {
-        let dt = dt.max(1e-4);
         let direction = direction.normalize_or_zero();
         let (way, pace) = map.map_or((Some(direction), 1.0), |map| map.way(self.at, direction));
+        self.advance(direction, way, pace, map, dt);
+    }
+
+    /// Walk towards `direction` where that is known to be clear, however narrow
+    /// it is: with walls close on both sides, `walk` would rather stop.
+    pub fn squeeze(&mut self, direction: Vec2, map: &WalkMap, dt: f32) {
+        let direction = direction.normalize_or_zero();
+        self.advance(direction, Some(direction), 0.6, Some(map), dt);
+    }
+
+    /// Go towards `direction` by way of `way`, at `pace` times the full speed.
+    fn advance(
+        &mut self,
+        direction: Vec2,
+        way: Option<Vec2>,
+        pace: f32,
+        map: Option<&WalkMap>,
+        dt: f32,
+    ) {
+        let dt = dt.max(1e-4);
         if direction != self.direction {
             (self.direction, self.walked) = (direction, false);
         }
@@ -101,7 +164,10 @@ impl Body {
                 spin = (off * FOLLOW.min(1.0 / dt)).clamp(-TURN, TURN);
             }
             if !stopped {
-                wanted = SPEED * pace * (off.cos() + 0.1).clamp(0.0, 1.0);
+                // Slow down to turn, but walk around a corner rather than stop
+                // at it, in an arc that is small enough to arrive anywhere.
+                let around = CORNER * (1.0 - (off.abs() - 1.6) / 0.5).clamp(0.0, 1.0);
+                wanted = SPEED * pace * (off.cos() + 0.1).clamp(around, 1.0);
             }
         }
         self.spin += (spin - self.spin).clamp(-TWIST * dt, TWIST * dt);
@@ -175,17 +241,33 @@ fn curve((a, va): (f32, f32), (b, vb): (f32, f32), t: f32) -> f32 {
         + vb * (t3 - t2)
 }
 
-/// The pitch at which a foot lands, and at which it pushes off.
-const LANDING: f32 = 0.30;
-const PUSH: f32 = -0.90;
+/// The pitch at which a foot lands, and at which it leaves the floor.
+const LANDING: f32 = 0.350;
+const PUSH: f32 = -1.049;
+/// When the heel lifts, and how fast it turns the foot by the time the toe
+/// leaves the floor, in radians per cycle.
+const HEEL_OFF: f32 = 0.418;
+const PUSH_SPEED: f32 = -7.05;
+
+// The numbers in the next functions are fitted to how far people bend their
+// knees when they walk, without a jolt when a foot lands or leaves the floor.
 
 /// The pitch of a foot on the floor in a full step, at `u` of the cycle.
 fn rolling(u: f32) -> f32 {
-    if u < 0.3 {
+    if u < HEEL_OFF {
         LANDING.lerp(FLAT, smooth(u / 0.1))
     } else {
-        FLAT.lerp(PUSH, smooth((u - 0.3) / 0.36))
+        let push = STANCE - HEEL_OFF;
+        let t = ((u - HEEL_OFF) / push).min(1.0);
+        curve((FLAT, 0.0), (PUSH, PUSH_SPEED * push), t)
     }
+}
+
+/// The height of the hips in a full step: lowest when a foot lands, highest
+/// over the foot on the floor.
+fn hips(cycle: f32) -> f32 {
+    let w = (cycle + 0.017) * 2.0 * TAU;
+    0.8428 - 0.0235 * w.cos() - 0.0048 * (2.0 * w).cos()
 }
 
 /// The ankle of a foot on the floor: how far in front of its flat place, and
@@ -202,15 +284,17 @@ fn rolled(pitch: f32) -> (f32, f32) {
 /// A foot in the air, `t` of the way: how much of the distance is behind it,
 /// its height and its pitch, in a full step.
 fn flying(t: f32) -> (f32, f32, f32) {
-    let (roll, y) = rolled(rolling(STANCE));
+    let (roll, y) = rolled(PUSH);
     let start = REACH - CYCLE * STANCE + roll;
     let body = CYCLE * (1.0 - STANCE);
     // Carry on from the push, and land at the speed of the floor.
-    let z = curve((start, -0.15), (REACH, -body), t) + body * t;
+    let spin = PUSH_SPEED * (1.0 - STANCE);
+    let (up, level) = PUSH.sin_cos();
+    let z = curve((start, FOOT * up * spin - body), (REACH, -body), t) + body * t;
     (
         (z - start) / (REACH + body - start),
-        curve((y, 0.22), (HEEL, -0.10), t),
-        curve((rolling(STANCE), -0.5), (LANDING, 0.0), t),
+        curve((y, 0.052 - FOOT * level * spin), (HEEL, -0.10), t),
+        curve((PUSH, spin), (LANDING, -1.000), t),
     )
 }
 
@@ -224,6 +308,7 @@ impl Gait {
                 heading,
                 ankle: Vec3::new(ground.x, HEEL, ground.y),
                 pitch: FLAT,
+                tipped: 0.0,
                 left: None,
             }
         };
@@ -253,7 +338,7 @@ impl Gait {
                 && turn(foot.heading, heading).abs() < 0.12
         };
         let spin = turn(self.heading, heading) / dt.max(1e-4);
-        self.spin = self.spin.lerp(spin, (60.0 * dt).min(1.0));
+        self.spin = self.spin.lerp(spin, (20.0 * dt).min(1.0));
         self.heading = heading;
         let mut rest = [0, 1].map(|i| settled(&self.feet[i], sides[i]));
         if !self.stepping && (moving || rest != [true; 2]) {
@@ -278,14 +363,15 @@ impl Gait {
             .lerp(push.clamp_length_max(0.12), (8.0 * dt).min(1.0));
 
         if self.stepping {
-            // Hurry when the body gets away or turns away from a foot on the
-            // floor.
+            // Hurry when the body gets away from a foot on the floor, sooner if
+            // that is left beside it in a turn.
             let strain = |f: &Foot| {
-                let far = (f.ground.distance(at) - 0.50) * 8.0;
-                far.max((turn(f.heading, heading).abs() - 0.7) * 2.5)
+                let off = f.ground - at;
+                let aside = off.dot(beside(heading)).abs();
+                ((off.length() - 0.50) * 8.0).max((aside - ASIDE) * 10.0)
             };
             let down = self.feet.iter().filter(|f| f.left.is_none());
-            let hurry = down.map(strain).fold(0.0, f32::max).min(1.8);
+            let hurry = down.map(strain).fold(0.0, f32::max).min(HASTE);
             let rate = SPEED / CYCLE * (1.0 + hurry);
             self.cycle = (self.cycle + rate * dt).rem_euclid(1.0);
             for i in 0..2 {
@@ -302,20 +388,29 @@ impl Gait {
                 // from now, on a body that goes on turning as it does.
                 let lands_at = |after: f32| {
                     let turned = (self.spin * (after + 0.06)).clamp(-0.2, 0.2);
-                    let to = heading + turned;
+                    // It points into the turn, for the body to turn over it.
+                    let lead = (self.spin * 0.16 * sides[i]).clamp(-TOE_IN * 0.8, TOE_OUT * 0.8);
+                    let to = heading + lead * sides[i];
                     let way = |angle: f32| Vec2::from_angle(-angle).rotate(velocity);
                     let place = at
                         + way(turned / 2.0) * after
                         + way(turned) * (REACH / SPEED)
-                        + beside(to) * HIP * sides[i];
-                    (place + crossed(place, to), to)
+                        + beside(heading + turned) * HIP * sides[i];
+                    (place + crossed(place, heading + turned), to)
                 };
                 if u >= STANCE && foot.left.is_none() && (moving || !rest[i]) {
-                    foot.left = Some((foot.ankle, foot.pitch, foot.heading));
+                    // It finished its push a little before this frame.
+                    let pushed = FLAT.lerp(PUSH, self.stride).min(foot.pitch);
+                    foot.left = Some((foot.on_floor(pushed), pushed, foot.heading));
                 } else if u < STANCE && foot.left.is_some() {
                     foot.left = None;
-                    // It landed a little before this frame.
-                    (foot.ground, foot.heading) = lands_at(-u / rate);
+                    if foot.ankle.y < HEEL + 1e-3 {
+                        // It touched the floor in the last frame.
+                        foot.ground = Vec2::new(foot.ankle.x, foot.ankle.z);
+                    } else {
+                        // It landed a little before this frame.
+                        (foot.ground, foot.heading) = lands_at(-u / rate);
+                    }
                 }
                 if let Some((from, pitch, faced)) = foot.left {
                     let t = ((u - STANCE) / (1.0 - STANCE)).clamp(0.0, 1.0);
@@ -346,8 +441,7 @@ impl Gait {
 
         // Feet on the floor roll from heel to toe, further if the leg would
         // otherwise be too short.
-        let bob = 0.838 - 0.017 * ((self.cycle - 0.01) * 2.0 * TAU).cos();
-        let wanted = STANDING.lerp(bob, self.stride);
+        let wanted = STANDING.lerp(hips(self.cycle), self.stride);
         self.height = wanted.min(self.height + 0.5 * dt).max(wanted - 0.10);
         for (i, side) in sides.into_iter().enumerate() {
             let u = (self.cycle + [0.5, 0.0][i]).rem_euclid(1.0);
@@ -355,15 +449,12 @@ impl Gait {
             let height = self.height;
             let foot = &mut self.feet[i];
             if foot.left.is_some() {
+                foot.tipped = 0.0;
                 continue;
             }
-            let ankle = |pitch: f32| {
-                let (roll, y) = rolled(pitch);
-                let place = foot.ground + ahead(foot.heading) * roll;
-                Vec3::new(place.x, y, place.y)
-            };
-            let short =
-                |pitch: f32| ankle(pitch).distance(Vec3::new(hip.x, height, hip.y)) > LONGEST;
+            foot.pivot(heading, side, dt);
+            let joint = Vec3::new(hip.x, height, hip.y);
+            let short = |pitch: f32| foot.on_floor(pitch).distance(joint) > LONGEST;
             let mut pitch = if self.stepping && u < STANCE {
                 FLAT.lerp(rolling(u), self.stride)
             } else {
@@ -373,11 +464,21 @@ impl Gait {
             if pitch > foot.pitch && foot.pitch < FLAT {
                 pitch = pitch.min(foot.pitch + 5.0 * dt);
             }
+            pitch = pitch.min(pitch.max(FLAT) - foot.tipped);
             let in_front = (hip - foot.ground).dot(ahead(foot.heading)) > 0.0;
-            while in_front && short(pitch) && pitch > -1.25 {
-                pitch -= 0.02;
+            if in_front && short(pitch) {
+                let (mut enough, mut less) = (-1.25, pitch);
+                for _ in 0..12 {
+                    let middle = 0.5 * (enough + less);
+                    if short(middle) {
+                        less = middle;
+                    } else {
+                        enough = middle;
+                    }
+                }
+                pitch = enough;
             }
-            foot.ankle = ankle(pitch);
+            foot.ankle = foot.on_floor(pitch);
             foot.pitch = pitch;
         }
         // What the feet cannot make up for, the knees do.
@@ -569,10 +670,11 @@ mod tests {
                 let [left, right] = pair[1].feet;
                 let gap = right.ankle.x - left.ankle.x;
                 assert!(gap > 0.03, "feet {gap} apart, plan {n} frame {i}");
-                for foot in [left, right] {
-                    let (out, twist) = (foot.ankle.x.abs(), foot.turn.abs());
+                for (foot, side) in [(left, -1.0), (right, 1.0)] {
+                    let (out, twist) = (foot.ankle.x.abs(), foot.turn * side);
                     assert!(out < 0.36, "{out} to the side, plan {n} frame {i}");
-                    assert!(twist < 1.45, "twisted by {twist}, plan {n} frame {i}");
+                    let natural = (-0.55..0.90).contains(&twist);
+                    assert!(natural, "twisted by {twist}, plan {n} frame {i}");
                 }
                 let step = pair[1].position - pair[0].position;
                 let sideways = Vec2::new(step.x, step.z).dot(beside(pair[1].heading));
@@ -598,6 +700,32 @@ mod tests {
         assert!((0.8..1.3).contains(&most), "knees bend by {most}");
         assert!(lift > 0.04, "the swinging foot only clears {lift} m");
         assert!((ahead - REACH).abs() < 0.03, "steps {ahead} m ahead");
+    }
+
+    #[test]
+    fn a_step_is_smooth_and_its_standing_leg_nearly_straight() {
+        let poses = walk(&[(4.0, Vec2::Y)]);
+        let bends: Vec<f32> = poses[60..]
+            .iter()
+            .map(|pose| {
+                let leg = legs(pose)[1];
+                (leg.knee - leg.hip).angle_between(leg.ankle - leg.knee)
+            })
+            .collect();
+        for w in bends.windows(3) {
+            let jolt = (w[2] - 2.0 * w[1] + w[0]).abs();
+            assert!(jolt < 0.10, "the knee jolts by {jolt}");
+        }
+        for w in poses[60..].windows(3) {
+            let jolt = (w[2].hips - 2.0 * w[1].hips + w[0].hips).abs();
+            assert!(jolt < 0.004, "the hips jolt by {jolt} m");
+        }
+        // Between the other foot's leaving the floor and this heel's lifting.
+        for (pose, bend) in poses[60..].iter().zip(&bends) {
+            if (0.12..0.45).contains(&(pose.phase / TAU)) {
+                assert!(*bend < 0.45, "crouches, the knee bent by {bend}");
+            }
+        }
     }
 
     #[test]

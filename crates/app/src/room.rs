@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Vec2, Vec3};
 use octo_asset::room::{load_painting, load_room, Air, Door, LightLayer, Mood, Room, RoomCamera};
@@ -13,15 +13,18 @@ use octo_renderer::walk::WalkMap;
 use octo_renderer::{
     figure,
     gait::{Body, Gait, SPEED},
+    look::Look,
     room::{FigurePose, Frame},
 };
 use octo_renderer::{PresentPass, RoomRenderer};
+
+use crate::click::{Journey, Target};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 pub const USAGE: &str = "\
 Usage:
@@ -35,17 +38,23 @@ Room options:
                     (default painting: DIR/painting.png, the first style, or
                     DIR/colour-even.png)
   --style NAME      with --relight: start in this style, one of DIR/styles/*.png
+  --styles A,B,...  with --relight: only these styles, on the keys 1, 2, ... in
+                    this order. Starts in the first, unless --style is given
   --mood NAME       the light to start with (default: the room's first one)
   --at X,Y          where the figure starts, in Blender's metres
   --facing DEG      which way it faces, turning from Blender's +X towards +Y
   --shot FILE       save one PNG and exit, without opening a window
   --empty           leave the figure out of the --shot picture
   --route STEPS     walk by script: \"X,Y\" goes there in a straight line, in the
-                    room the figure is in by then, and \"wait:S\" stands for S
-                    seconds. With --relight, \"light\" changes the light and
-                    \"style:N\" the style, like the key N
+                    room the figure is in by then, \"click:X,Y\" clicks on that
+                    pixel of the picture, and \"wait:S\" stands for S seconds.
+                    With --relight, \"light\" changes the light and \"style:N\"
+                    the style, like the key N
   --film FILE       with --route: save raw RGBA frames, 30 per second, and
                     exit; - writes them to standard output, for ffmpeg
+
+Click on the floor to walk there, or on a doorway to walk through it. Hold the
+button to lead the figure along.
 
 Keys: WASD or the arrow keys walk, L changes the light, 1 to 9 pick a style,
 0 goes back to each room's own painting, Esc quits.";
@@ -54,6 +63,8 @@ const HEIGHT: f32 = 1.75;
 const FADE: f32 = 4.0; // seconds from one mood to the next
 const DOOR: f32 = 0.35; // seconds to fade out of a room, and into the next
 const STEP: f32 = 1.0 / 60.0; // seconds between the frames of a script
+/// How often the mouse sends the figure somewhere else while it leads it along.
+const LEAD: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
@@ -61,6 +72,7 @@ pub struct Options {
     painting: Option<PathBuf>,
     relight: bool,
     style: Option<String>,
+    styles: Vec<String>,
     mood: Option<String>,
     at: Option<Vec2>,
     facing: Option<f32>,
@@ -74,6 +86,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Leg {
     Walk(Vec2),
+    /// A mouse click at this pixel of the picture.
+    Click(Vec2),
     Wait(f32),
     Light,
     Style(usize),
@@ -88,6 +102,9 @@ impl Leg {
             n.parse().ok().map(Leg::Style)
         } else if let Some(seconds) = text.strip_prefix("wait:") {
             number(seconds).filter(|s| *s >= 0.0).map(Leg::Wait)
+        } else if let Some(pixel) = text.strip_prefix("click:") {
+            let (x, y) = pixel.split_once(',')?;
+            Some(Leg::Click(Vec2::new(number(x)?, number(y)?)))
         } else {
             let (x, y) = text.split_once(',')?;
             // Blender's +Y is -Z here.
@@ -117,6 +134,10 @@ impl Options {
                 "--painting" => options.painting = Some(value()?.into()),
                 "--relight" => options.relight = true,
                 "--style" => options.style = Some(value()?.clone()),
+                "--styles" => {
+                    let names = value()?.split(',').map(|n| n.trim().to_string());
+                    options.styles = names.collect();
+                }
                 "--mood" => options.mood = Some(value()?.clone()),
                 "--at" => {
                     let text = value()?;
@@ -133,7 +154,7 @@ impl Options {
                 "--route" => {
                     let leg = |text| {
                         Leg::parse(text).ok_or_else(|| {
-                            format!("--route: '{text}' is not X,Y, wait:SECONDS, light or style:N")
+                            format!("--route: '{text}' is not X,Y, click:X,Y, wait:SECONDS, light or style:N")
                         })
                     };
                     options.route = value()?
@@ -152,6 +173,9 @@ impl Options {
         }
         if options.style.is_some() && !options.relight {
             return Err("--style only works with --relight".into());
+        }
+        if !options.styles.is_empty() && !options.relight {
+            return Err("--styles only works with --relight".into());
         }
         if options.empty && options.shot.is_none() {
             return Err("--empty only works with --shot".into());
@@ -205,6 +229,21 @@ impl Walker {
     fn update(&mut self, direction: Vec2, dt: f32) -> bool {
         let faced = self.body.heading;
         self.body.walk(direction, Some(&self.map), dt);
+        self.moved(faced, dt)
+    }
+
+    /// The same along `journey`. Returns whether that goes on.
+    fn follow(&mut self, journey: &mut Journey, dt: f32) -> bool {
+        let faced = self.body.heading;
+        let on = journey.walk(&mut self.body, &self.map, dt);
+        if on {
+            self.moved(faced, dt);
+        }
+        on
+    }
+
+    /// Let the legs follow the body, which faced `faced` before.
+    fn moved(&mut self, faced: f32, dt: f32) -> bool {
         let Body {
             at,
             velocity,
@@ -373,6 +412,12 @@ fn plain(style: &str) -> &str {
     }
 }
 
+/// How to paint the figure to go with this painting.
+fn look_of(painting: &Path) -> &'static Look {
+    let name = painting.file_stem().unwrap_or_default();
+    Look::of(plain(&name.to_string_lossy()))
+}
+
 /// A loaded room, and the figure and the light in it.
 struct Place {
     folder: PathBuf,
@@ -383,6 +428,8 @@ struct Place {
     painting: PathBuf,
     /// The style that the renderer shows.
     shown: Option<String>,
+    /// How the figure is painted to go with it.
+    look: &'static Look,
 }
 
 /// Load the first room, then all rooms that its doors lead to, and so on. A
@@ -400,6 +447,7 @@ fn load_places(options: &Options) -> Result<Vec<Place>, String> {
         lights: Lights::new(&room.layers, &room.moods, options.mood.as_deref())?,
         folder,
         room,
+        look: look_of(&painting),
         painting,
         shown: None,
     }];
@@ -435,6 +483,7 @@ fn load_places(options: &Options) -> Result<Vec<Place>, String> {
                             lights: Lights::new(&room.layers, &room.moods, None)?,
                             folder: folder.clone(),
                             room,
+                            look: look_of(&painting),
                             painting,
                             shown: None,
                         })
@@ -529,6 +578,9 @@ struct World {
     /// The room the figure is in.
     here: usize,
     passage: Passage,
+    /// Where the mouse sent the figure, and the mark there.
+    journey: Option<Journey>,
+    mark: (Vec2, f32),
     /// All styles that any room was painted in, and the chosen one.
     styles: Vec<String>,
     style: Option<String>,
@@ -543,20 +595,40 @@ impl World {
             places,
             here: 0,
             passage: Passage::default(),
+            journey: None,
+            mark: (Vec2::ZERO, 0.0),
             styles,
             style: None,
         }
     }
 
-    /// Choose a style by its name, with or without its letter.
-    fn choose(&mut self, name: &str) -> Result<(), String> {
+    /// A style by its name, with or without its letter.
+    fn find(&self, name: &str) -> Result<String, String> {
         let known = |s: &&String| *s == name || plain(s) == name;
-        let Some(style) = self.styles.iter().find(known) else {
+        self.styles.iter().find(known).cloned().ok_or_else(|| {
             let names: Vec<_> = self.styles.iter().map(|s| plain(s)).collect();
-            return Err(format!("no style '{name}'; there is: {}", names.join(", ")));
-        };
-        self.style = Some(style.clone());
+            format!("no style '{name}'; there is: {}", names.join(", "))
+        })
+    }
+
+    fn choose(&mut self, name: &str) -> Result<(), String> {
+        self.style = Some(self.find(name)?);
         Ok(())
+    }
+
+    /// Put only these styles on the keys, in this order, and choose the first.
+    fn focus(&mut self, names: &[String]) -> Result<(), String> {
+        let found = names.iter().map(|n| self.find(n));
+        self.styles = found.collect::<Result<_, _>>()?;
+        self.style = self.styles.first().cloned();
+        Ok(())
+    }
+
+    /// Which key picks which style.
+    fn keys(&self) -> String {
+        let keys = self.styles.iter().take(9).enumerate();
+        let keys = keys.map(|(i, s)| format!("{} {}", i + 1, plain(s)));
+        keys.collect::<Vec<_>>().join(", ")
     }
 
     /// Choose a style by its key, from 1. 0 is the painting of the start.
@@ -584,6 +656,7 @@ impl World {
         let file = file.as_ref().unwrap_or(&place.painting);
         let painting = load_painting(file, renderer.width, renderer.height)?;
         renderer.repaint(queue, &painting);
+        place.look = look_of(file);
         Ok(())
     }
 
@@ -606,16 +679,52 @@ impl World {
         &self.places[self.here]
     }
 
+    /// What is at `pixel` of the current room's picture.
+    fn target(&self, pixel: Vec2) -> Option<Target> {
+        let place = self.place();
+        Target::at(&place.room, place.walker.map.floor_y, pixel)
+    }
+
+    /// Send the figure to `target`.
+    fn go(&mut self, target: &Target) {
+        if self.passage.to.is_some() {
+            return;
+        }
+        let walker = &self.places[self.here].walker;
+        self.journey = Journey::new(&walker.map, walker.body.at, target);
+        if let Some(journey) = &self.journey {
+            // The mark lies where the figure can get to.
+            let end = match target {
+                Target::Spot(_) => journey.end(),
+                Target::Door(_) => target.spot(),
+            };
+            self.mark = (end, 1.0);
+        }
+    }
+
     /// Advance by `dt` seconds, with the figure going in the floor direction
-    /// `wanted`. Returns whether anything on screen goes on changing.
+    /// `wanted`, or else to where the mouse sent it. Returns whether anything
+    /// on screen goes on changing.
     fn step(&mut self, mut wanted: Vec2, dt: f32) -> bool {
+        let place = &mut self.places[self.here];
         if self.passage.to.is_some() {
             // Walk on through the door until it is dark.
             wanted = self.passage.out;
+            self.journey = None;
+        } else if wanted != Vec2::ZERO {
+            self.journey = None;
         }
-        let place = &mut self.places[self.here];
+        if self.journey.is_none() {
+            self.mark.1 = (self.mark.1 - dt / 0.3).max(0.0);
+        }
         let before = place.walker.body.at;
-        let walking = place.walker.update(wanted, dt);
+        let led = self.journey.as_mut();
+        let walking = if led.is_some_and(|journey| place.walker.follow(journey, dt)) {
+            true
+        } else {
+            self.journey = None;
+            place.walker.update(wanted, dt)
+        };
         let changing = place.lights.update(dt);
         let after = place.walker.body.at;
         let door = place.room.doors.iter().find(|d| d.crossed(before, after));
@@ -626,12 +735,14 @@ impl World {
         if let Some(next) = self.passage.update(dt) {
             let from = self.places[self.here].folder.clone();
             self.here = next;
+            self.mark.1 = 0.0;
             let place = &mut self.places[next];
             if let Some((at, heading, _)) = arrival(&place.room.doors, &from, self.passage.out) {
                 place.walker.appear(at, heading);
             }
         }
-        walking || changing || self.passage.to.is_some() || self.passage.dark > 0.0
+        let passing = self.passage.to.is_some() || self.passage.dark > 0.0;
+        walking || changing || passing || self.journey.is_some() || self.mark.1 > 0.0
     }
 
     /// Calls `draw` with what the current room looks like now.
@@ -644,10 +755,12 @@ impl World {
         };
         draw(&Frame {
             pose: Some(&pose),
+            look: place.look,
             weights: &place.lights.weights(),
             fade: 1.0 - self.passage.dark,
             air: place.lights.air(),
             time,
+            mark: self.mark,
         })
     }
 }
@@ -683,7 +796,11 @@ impl<'a> Guide<'a> {
         if world.passage.to.is_some() {
             // On the way out, the figure walks by itself.
             let Passage { at, out, .. } = world.passage;
-            self.out = matches!(self.leg, Some(Leg::Walk(to)) if (*to - at).dot(out) > 0.0);
+            self.out = match self.leg {
+                Some(Leg::Walk(to)) => (*to - at).dot(out) > 0.0,
+                Some(Leg::Click(_)) => self.seconds > 0.0,
+                _ => false,
+            };
             world.step(Vec2::ZERO, dt);
             return Ok(true);
         }
@@ -705,6 +822,15 @@ impl<'a> Guide<'a> {
                     true
                 }
                 Leg::Wait(seconds) => self.seconds >= seconds,
+                Leg::Click(pixel) => {
+                    if self.seconds == 0.0 && world.here == self.room {
+                        let target = world.target(pixel).ok_or_else(|| {
+                            format!("--route: nothing to click on at {},{}", pixel.x, pixel.y)
+                        })?;
+                        world.go(&target);
+                    }
+                    world.journey.is_none()
+                }
                 Leg::Walk(to) => {
                     let at = world.place().walker.body.at;
                     wanted = to - at;
@@ -775,6 +901,9 @@ fn film(world: &mut World, route: &[Leg], mut out: impl std::io::Write) -> Resul
 
 pub fn run(options: Options) -> Result<(), String> {
     let mut world = World::new(load_places(&options)?);
+    if !options.styles.is_empty() {
+        world.focus(&options.styles)?;
+    }
     if let Some(style) = &options.style {
         world.choose(style)?;
     }
@@ -804,11 +933,13 @@ pub fn run(options: Options) -> Result<(), String> {
             room,
             walker,
             lights,
+            look,
             ..
         } = world.place();
         let pose = walker.pose();
         let frame = Frame {
             pose: (!options.empty).then_some(&pose),
+            look,
             weights: &lights.steady(),
             air: lights.air(),
             time: 10.0,
@@ -825,12 +956,19 @@ pub fn run(options: Options) -> Result<(), String> {
         .map_err(|e| format!("cannot write '{}': {e}", path.display()));
     }
 
+    if options.relight && !world.styles.is_empty() {
+        println!("Styles: {}", world.keys());
+    }
     let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = RoomApp {
         world,
         relight: options.relight,
         held: HashSet::new(),
+        mouse: Vec2::ZERO,
+        pressed: false,
+        aim: None,
+        sent: None,
         last: Instant::now(),
         moving: false,
         view: None,
@@ -859,6 +997,14 @@ struct RoomApp {
     /// Styles are lit evenly, so they only look right with the room's light.
     relight: bool,
     held: HashSet<KeyCode>,
+    /// Where the mouse is in the window, and whether its button leads the
+    /// figure along.
+    mouse: Vec2,
+    pressed: bool,
+    /// Where to send the figure with the next frame, and when that was done
+    /// last. A mouse moves more often than there is time to plan a way.
+    aim: Option<Target>,
+    sent: Option<Instant>,
     last: Instant,
     /// Whether the previous frame changed anything, so `last` is its time.
     moving: bool,
@@ -898,7 +1044,23 @@ impl ApplicationHandler for RoomApp {
                 view.gpu.resize(size.width, size.height);
                 view.window.request_redraw();
             }
-            WindowEvent::Focused(false) => self.held.clear(),
+            WindowEvent::Focused(false) => {
+                self.held.clear();
+                self.pressed = false;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = Vec2::new(position.x as f32, position.y as f32);
+                self.point();
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.pressed = state == ElementState::Pressed;
+                self.sent = None; // this one counts at once
+                self.point();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(key) = event.physical_key else {
                     return;
@@ -930,6 +1092,28 @@ impl ApplicationHandler for RoomApp {
 }
 
 impl RoomApp {
+    /// Show what the mouse points at, and send the figure there while the
+    /// button is down.
+    fn point(&mut self) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        let window = (
+            view.gpu.surface_config.width,
+            view.gpu.surface_config.height,
+        );
+        let present = &view.rooms[self.world.here].1;
+        let target = self.world.target(present.pixel(self.mouse, window));
+        view.window.set_cursor(match target {
+            Some(Target::Door(_)) => CursorIcon::Pointer,
+            _ => CursorIcon::Default,
+        });
+        if target.is_some() && self.pressed {
+            self.aim = target;
+            view.window.request_redraw();
+        }
+    }
+
     fn draw(&mut self) {
         let Some(view) = &self.view else {
             return;
@@ -942,11 +1126,19 @@ impl RoomApp {
             1.0 / 60.0
         };
         self.last = now;
+        if self.sent.is_none_or(|sent| now - sent >= LEAD) {
+            if let Some(target) = self.aim.take() {
+                self.world.go(&target);
+                self.sent = Some(now);
+            }
+        }
         let wanted = direction(&self.world.place().room.camera, &self.held);
         let before = self.world.here;
         self.moving = self.world.step(wanted, elapsed);
         if self.world.here != before {
             view.window.set_title(&self.world.title());
+            // The mouse now points at something else.
+            (self.pressed, self.aim) = (false, None);
         }
 
         let gpu = &view.gpu;
@@ -978,7 +1170,7 @@ impl RoomApp {
         present.render(&mut encoder, &target, window);
         gpu.queue.submit([encoder.finish()]);
         frame.present();
-        if self.moving {
+        if self.moving || self.aim.is_some() {
             view.window.request_redraw();
         }
     }
@@ -1011,6 +1203,7 @@ mod tests {
             "--room r --empty",
             "--room r --mood night",
             "--room r --style gouache",
+            "--room r --styles gouache,monet",
             "--room r --route 1,2",
             "--room r --film f",
             "--room r --film f --route 1;2",
@@ -1141,6 +1334,7 @@ mod tests {
             doors: vec![],
             inside: None,
             weather: vec![],
+            surfaces: vec![],
         }
     }
 
@@ -1155,6 +1349,7 @@ mod tests {
             at: Vec2::new(x, 0.5),
             out: Vec2::new(x.signum(), 0.0),
             width: 1.0,
+            by: vec![],
         }
     }
 
@@ -1167,6 +1362,7 @@ mod tests {
             room,
             painting: PathBuf::new(),
             shown: None,
+            look: look_of(Path::new("")),
         }
     }
 
@@ -1235,6 +1431,18 @@ mod tests {
     }
 
     #[test]
+    fn a_scripted_click_that_leads_through_a_door_is_done_there() {
+        // A click with a door on every pixel, so one in the next room would
+        // lead back.
+        let mut world = world();
+        for place in &mut world.places {
+            place.room.surfaces = [0, 0, 0, 1].repeat(place.room.depth.len());
+        }
+        follow(&mut world, "click:0,0 wait:1");
+        assert_eq!(world.here, 1);
+    }
+
+    #[test]
     fn a_script_waits_and_changes_the_light_and_the_style() {
         let mut world = world();
         let mood = |name: &str| Mood {
@@ -1274,6 +1482,36 @@ mod tests {
     }
 
     #[test]
+    fn a_click_leads_into_the_next_room_and_ends_there() {
+        let mut world = world();
+        world.go(&Target::Door(door("/b", 2.0)));
+        assert_eq!(world.mark, (Vec2::new(2.0, 0.5), 1.0));
+        let frames = (0..900).find(|_| !world.step(Vec2::ZERO, STEP));
+        assert!(frames.is_some(), "keeps redrawing");
+        assert_eq!((world.here, world.mark.1), (1, 0.0));
+        assert!(world.journey.is_none(), "goes on in the next room");
+        let at = world.place().walker.body.at;
+        assert!((at.x + 1.65).abs() < 0.3, "walks on to {at}");
+    }
+
+    #[test]
+    fn a_key_takes_over_from_the_mouse() {
+        let mut world = world();
+        world.go(&Target::Spot(Vec2::new(1.5, 1.5)));
+        for _ in 0..30 {
+            world.step(Vec2::ZERO, STEP);
+        }
+        assert!(world.journey.is_some() && world.mark.1 == 1.0);
+        world.step(Vec2::NEG_X, STEP);
+        assert!(world.journey.is_none());
+        for _ in 0..60 {
+            world.step(Vec2::NEG_X, STEP);
+        }
+        let at = world.place().walker.body.at;
+        assert!(at.x < 0.3 && world.mark.1 == 0.0, "still goes to {at}");
+    }
+
+    #[test]
     fn of_two_doors_between_the_same_rooms_the_opposite_one_leads_back() {
         let doors = |to: &str| vec![door(to, -2.0), door(to, 2.0)];
         let mut world = World::new(vec![place("/a", doors("/b")), place("/b", doors("/a"))]);
@@ -1300,6 +1538,18 @@ mod tests {
         assert!(notes[0].contains("/gone") && notes[1].contains("no door leads back"));
         let open = places.iter().map(|p| p.room.doors.len());
         assert_eq!(open.collect::<Vec<_>>(), [1, 1, 0]);
+    }
+
+    #[test]
+    fn the_figure_is_painted_like_the_room() {
+        let look = |file: &str| look_of(Path::new(file));
+        assert_eq!(look("rooms/lounge/styles/l-monet.png"), Look::of("monet"));
+        assert_eq!(look("monet.png"), Look::of("monet"));
+        assert_ne!(
+            look("rooms/lounge/styles/l-monet.png"),
+            look("m-turner.png")
+        );
+        assert_eq!(look("rooms/monet/colour-even.png"), Look::of(""));
     }
 
     #[test]
@@ -1334,6 +1584,18 @@ mod tests {
             .unwrap_err()
             .contains("loose-oil, gouache"));
         assert_eq!(digit(KeyCode::Digit9), Some(9));
+
+        // Only some of them on the keys, in an order of their own.
+        world.styles.push("c-monet".into());
+        assert_eq!(world.keys(), "1 loose-oil, 2 gouache, 3 monet");
+        assert!(world.focus(&["monet".into(), "oil".into()]).is_err());
+        assert_eq!(world.styles.len(), 3, "a wrong name changes nothing");
+        let options = parse("--room r --relight --styles monet,loose-oil").unwrap();
+        world.focus(&options.styles).unwrap();
+        assert_eq!(world.style.as_deref(), Some("c-monet"));
+        assert_eq!(world.keys(), "1 monet, 2 loose-oil");
+        assert!(world.pick(2) && world.style.as_deref() == Some("a-loose-oil"));
+        assert!(!world.pick(3) && world.choose("gouache").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1380,7 +1642,7 @@ mod tests {
             (KeyCode::ArrowLeft, -camera.right),
         ] {
             let wanted = direction(&camera, &HashSet::from([key]));
-            for _ in 0..60 {
+            for _ in 0..90 {
                 assert!(walker.update(wanted, 1.0 / 60.0));
             }
             // After turning around and picking up speed.
@@ -1424,16 +1686,16 @@ mod tests {
         // Walking straight on goes into the room; turning back goes out.
         let ahead = Vec2::new(heading.sin(), heading.cos());
         assert!(ahead.distance(Vec2::X) < 1e-5);
-        let mut leaves = |way: Vec2| {
-            (0..60).any(|_| {
+        let mut leaves = |way: Vec2, frames: usize| {
+            (0..frames).any(|_| {
                 let before = walker.body.at;
                 walker.update(way, 1.0 / 60.0);
                 back.crossed(before, walker.body.at)
             })
         };
-        assert!(!leaves(ahead));
-        assert!(!leaves(-ahead));
-        assert!(leaves(-ahead));
+        assert!(!leaves(ahead, 60));
+        assert!(!leaves(-ahead, 60));
+        assert!(leaves(-ahead, 120));
     }
 
     #[test]

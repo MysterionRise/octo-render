@@ -1,6 +1,7 @@
 //! Where a figure can stand, worked out from the blockout geometry.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use glam::{Vec2, Vec3};
 use octo_asset::room::RoomCamera;
@@ -24,6 +25,12 @@ const ALONG: f32 = 0.4;
 /// The cells of a slanted wall are a staircase. This much of it counts as one
 /// wall, in metres of distance.
 const BLUR: f32 = 0.15;
+/// A route keeps this much further from everything than it has to, in metres,
+/// unless that makes it more than `DETOUR` times as long.
+const ROOM: f32 = 0.12;
+const DETOUR: f32 = 3.0;
+/// Routes are looked for on a grid of every so many cells.
+const STRIDE: usize = 2;
 
 pub struct WalkMap {
     /// Height of the floor: the level with the most upward-facing area that
@@ -168,8 +175,12 @@ impl WalkMap {
 
     /// Whether the whole figure fits here: floor below it, nothing in the way.
     pub fn is_free(&self, at: Vec2) -> bool {
+        self.has_room(at, self.radius)
+    }
+
+    fn has_room(&self, at: Vec2, radius: f32) -> bool {
         let at = (at - self.origin) / CELL;
-        let radius = self.radius / CELL;
+        let radius = radius / CELL;
         let (low, high) = ((at - radius).floor(), (at + radius).floor());
         if low.min_element() < 0.0 || high.x >= self.columns as f32 || high.y >= self.rows as f32 {
             return false;
@@ -277,6 +288,169 @@ impl WalkMap {
             }
         }
         found
+    }
+
+    /// How hard it is to stand here: 1 with room to spare, more in a narrow
+    /// place, and `None` where the figure does not fit.
+    fn effort(&self, at: Vec2) -> Option<f32> {
+        if !self.is_free(at) {
+            None
+        } else if self.has_room(at, self.radius + ROOM) {
+            Some(1.0)
+        } else {
+            Some(DETOUR)
+        }
+    }
+
+    /// The effort of walking straight from `a` to `b`, if nothing is in the way.
+    fn straight(&self, a: Vec2, b: Vec2) -> Option<f32> {
+        let length = a.distance(b);
+        let steps = (length / (0.6 * CELL)).ceil().max(1.0) as usize;
+        let mut sum = 0.0;
+        for i in 0..steps {
+            sum += self.effort(a.lerp(b, (i as f32 + 0.5) / steps as f32))?;
+        }
+        Some(sum * length / steps as f32)
+    }
+
+    /// Whether the figure can walk straight from `a` to `b`.
+    pub fn is_clear(&self, a: Vec2, b: Vec2) -> bool {
+        self.straight(a, b).is_some()
+    }
+
+    /// Whether it can do that with room to spare on both sides.
+    pub fn is_easy(&self, a: Vec2, b: Vec2) -> bool {
+        let effort = self.straight(a, b);
+        effort.is_some_and(|e| e <= 1.001 * a.distance(b)) && self.is_free(b)
+    }
+
+    /// The way from `from` to `to` around whatever is in between, as the points
+    /// to walk to one after the other. If nobody can get to `to`, it leads as
+    /// close to it as possible. It is empty if the figure is there already.
+    pub fn route(&self, from: Vec2, to: Vec2) -> Vec<Vec2> {
+        if self.is_easy(from, to) {
+            return vec![to];
+        }
+        let (columns, rows) = (self.columns.div_ceil(STRIDE), self.rows.div_ceil(STRIDE));
+        let size = CELL * STRIDE as f32;
+        let point = |node: usize| {
+            let at = Vec2::new((node % columns) as f32, (node / columns) as f32);
+            self.origin + (at + 0.5) * size
+        };
+        // The figure stands between the nodes: begin at those it can go to.
+        let near = ((from - self.origin) / size).floor();
+        let mut cost = vec![f32::INFINITY; columns * rows];
+        let mut before = vec![usize::MAX; columns * rows];
+        let mut effort: Vec<Option<Option<f32>>> = vec![None; columns * rows];
+        let mut open = BinaryHeap::new();
+        // Whole numbers of a tenth of a millimetre have an order.
+        let rank = |cost: f32, at: Vec2| Reverse(((cost + at.distance(to)) * 1e4) as u64);
+        for row in near.y as i64 - 1..=near.y as i64 + 1 {
+            for column in near.x as i64 - 1..=near.x as i64 + 1 {
+                if (0..columns as i64).contains(&column) && (0..rows as i64).contains(&row) {
+                    let node = row as usize * columns + column as usize;
+                    if let Some(first) = self.straight(from, point(node)) {
+                        cost[node] = first;
+                        open.push((rank(first, point(node)), node));
+                    }
+                }
+            }
+        }
+        // The node closest to the end; of several, the one with a short way.
+        let mut best: Option<(f32, usize)> = None;
+        let mut done = vec![false; columns * rows];
+        while let Some((_, node)) = open.pop() {
+            if std::mem::replace(&mut done[node], true) {
+                continue;
+            }
+            let at = point(node);
+            let left = at.distance(to);
+            let worth = left + 0.05 * cost[node];
+            if best.is_none_or(|(w, _)| worth < w) {
+                best = Some((worth, node));
+            }
+            if left < size && self.is_clear(at, to) {
+                best = Some((0.0, node));
+                break;
+            }
+            let (column, row) = ((node % columns) as i64, (node / columns) as i64);
+            for (dx, dy) in [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ] {
+                let (x, y) = (column + dx, row + dy);
+                if !(0..columns as i64).contains(&x) || !(0..rows as i64).contains(&y) {
+                    continue;
+                }
+                let next = y as usize * columns + x as usize;
+                if done[next] {
+                    continue;
+                }
+                let there = point(next);
+                let Some(hard) = *effort[next].get_or_insert_with(|| self.effort(there)) else {
+                    continue;
+                };
+                // Between two free nodes there may still be a thin post.
+                if !self.is_free(at.midpoint(there)) {
+                    continue;
+                }
+                let through = cost[node] + hard * at.distance(there);
+                if through < cost[next] {
+                    cost[next] = through;
+                    before[next] = node;
+                    open.push((rank(through, there), next));
+                }
+            }
+        }
+        let Some((_, mut node)) = best else {
+            return Vec::new();
+        };
+        let mut points = Vec::new();
+        if self.is_free(to) && self.is_clear(point(node), to) {
+            points.push(to);
+        }
+        while node != usize::MAX {
+            points.push(point(node));
+            node = before[node];
+        }
+        points.push(from);
+        points.reverse();
+        let mut route = self.shorten(&points);
+        if route.last().is_some_and(|end| end.distance(from) < 0.05) {
+            route.clear();
+        }
+        route
+    }
+
+    /// Leave out the points that only follow the grid. The first one is where
+    /// the figure stands, and is left out as well.
+    fn shorten(&self, points: &[Vec2]) -> Vec<Vec2> {
+        // The effort from the first point to each of them.
+        let mut sums = vec![0.0];
+        for pair in points.windows(2) {
+            let step = self.straight(pair[0], pair[1]);
+            sums.push(sums[sums.len() - 1] + step.unwrap_or(pair[0].distance(pair[1]) * DETOUR));
+        }
+        let mut short = Vec::new();
+        let mut here = 0;
+        while here + 1 < points.len() {
+            let easier = |next: &usize| {
+                let direct = self.straight(points[here], points[*next]);
+                direct.is_some_and(|d| d <= sums[*next] - sums[here] + 1e-3)
+            };
+            here = (here + 2..points.len())
+                .rev()
+                .find(easier)
+                .unwrap_or(here + 1);
+            short.push(points[here]);
+        }
+        short
     }
 
     /// The free spot nearest to `wanted`, or `None` if the room has none.
@@ -665,5 +839,62 @@ mod tests {
             assert!(!map.is_free(Vec2::new(300.0, 0.0)), "in the wall");
             assert!(!map.is_free(Vec2::ZERO), "far out of the picture");
         }
+    }
+
+    /// Every leg of a route is clear, and it ends near `end`.
+    fn check_route(map: &WalkMap, from: Vec2, to: Vec2, end: Vec2) -> f32 {
+        let route = map.route(from, to);
+        let mut at = from;
+        let mut length = 0.0;
+        for &next in &route {
+            assert!(map.is_clear(at, next), "blocked from {at} to {next}");
+            length += at.distance(next);
+            at = next;
+        }
+        assert!(at.distance(end) < 0.12, "{from} to {to} ends at {at}");
+        length
+    }
+
+    #[test]
+    fn a_route_leads_around_what_is_in_the_way() {
+        let map = map_of(&room(1.0));
+        let (left, right) = (Vec2::new(-1.5, 0.0), Vec2::new(1.5, 0.1));
+        let length = check_route(&map, left, right, right);
+        // Around the corners at 0.5 + 0.2 m, with some room to spare.
+        assert!((3.2..4.2).contains(&length), "{length} m");
+        assert!(map.route(left, right).len() <= 5, "follows the grid");
+        // On a clear way there is nothing but its end.
+        let ahead = Vec2::new(-1.5, 1.5);
+        assert_eq!(map.route(left, ahead), [ahead]);
+        assert!(map.route(left, left + 0.01).len() <= 1);
+    }
+
+    #[test]
+    fn a_route_to_something_solid_ends_next_to_it() {
+        let map = map_of(&room(1.0));
+        // On the near side of the box, and at the edge of the floor.
+        check_route(&map, Vec2::new(-1.5, 0.0), Vec2::ZERO, Vec2::new(-0.7, 0.0));
+        let outside = Vec2::new(5.0, 1.0);
+        check_route(&map, Vec2::new(1.5, 1.0), outside, Vec2::new(1.8, 1.0));
+    }
+
+    #[test]
+    fn a_route_does_not_lead_through_a_gap_that_is_too_narrow() {
+        // A wall across the floor with a gap at its end, for a figure 0.4 m wide.
+        let through = |gap: f32| {
+            let mut model = only(flat(2.0, 0.0));
+            for z in [-0.05, 0.05] {
+                let x = 2.0 - gap;
+                add_quad(
+                    &mut model,
+                    [[-2.0, 0.0, z], [x, 0.0, z], [x, 2.0, z], [-2.0, 2.0, z]],
+                );
+            }
+            let map = map_of(&model);
+            let (from, to) = (Vec2::new(-1.0, -1.0), Vec2::new(-1.0, 1.0));
+            map.route(from, to).last().unwrap().distance(to) < 0.1
+        };
+        assert!(through(0.6));
+        assert!(!through(0.3));
     }
 }

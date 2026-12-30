@@ -2,12 +2,15 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec2, Vec3};
 
+use crate::look::Shape;
 use crate::mesh::Vertex;
 
-/// Palette slots. `texcoord.x` is the slot plus how far around the limb a
-/// vertex is, from 0 to 1, and `texcoord.y` how far along it, for `room.wgsl`.
+/// Palette slots. `texcoord.x` is the slot plus half of how far around the limb
+/// a vertex is, which goes on a little past 1 where facets do, and `texcoord.y`
+/// how far along it, for `room.wgsl`.
 const SKIN: f32 = 0.0;
 const COAT: f32 = 1.0;
 const TROUSERS: f32 = 2.0;
@@ -16,6 +19,8 @@ const HAIR: f32 = 4.0;
 const SHIRT: f32 = 5.0;
 const SCARF: f32 = 6.0;
 const LEATHER: f32 = 7.0;
+const EYES: f32 = 8.0;
+const FACE: f32 = 9.0;
 
 /// How far the figure's elbows reach to either side, in metres.
 pub const HALF_WIDTH: f32 = 0.305;
@@ -93,12 +98,54 @@ impl Default for FigurePose {
 const SEGMENTS: u32 = 16;
 const CAP_ROWS: u32 = 5;
 
+/// What painting a vertex in brush strokes or facets takes, besides `Vertex`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct Mark {
+    /// The number of the limb and that of the facet, how far across the facet
+    /// the vertex is, and the radius of the limb.
+    pub place: [f32; 4],
+    /// The direction of the limb.
+    pub axis: [f32; 3],
+    /// Outwards from the limb, also where facets are flat.
+    pub round: [f32; 3],
+}
+
+impl Mark {
+    const ATTRIBS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+        3 => Float32x4,
+        4 => Float32x3,
+        5 => Float32x3,
+    ];
+
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Mark>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBS,
+        }
+    }
+}
+
+/// The figure as triangles.
+#[derive(Default)]
+pub(crate) struct Body {
+    pub vertices: Vec<Vertex>,
+    /// One for each vertex.
+    pub marks: Vec<Mark>,
+    pub indices: Vec<u32>,
+    /// The triangles that get an outline: all but the small things in the face.
+    pub outlined: Vec<u32>,
+}
+
 #[derive(Default)]
 struct Builder {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
+    body: Body,
+    facets: Option<(u32, f32)>,
     /// So that no two limbs get the same brush strokes.
     limbs: f32,
+    /// Leave the next limbs without an outline.
+    fine: bool,
 }
 
 impl Builder {
@@ -120,37 +167,98 @@ impl Builder {
         // Any side direction works, but keep it on X so that `flat` acts on Z.
         let side = (Vec3::X - axis * axis.x).normalize_or(Vec3::Z);
         let front = side.cross(axis);
-        let first = self.vertices.len() as u32;
         self.limbs += 1.0;
-        let along = |p: Vec3| (p - a).dot(axis) + self.limbs * 3.0;
-        let rows = 2 * (CAP_ROWS + 1);
-        for row in 0..rows {
-            let (centre, radius, t, round) = if row <= CAP_ROWS {
-                (a, ra, row as f32 / CAP_ROWS as f32 - 1.0, hem)
-            } else {
-                (b, rb, (row - CAP_ROWS - 1) as f32 / CAP_ROWS as f32, 1.0)
+        let limb = self.limbs;
+        let radius = ra.max(rb);
+        // A point on the surface: `t` goes from -1 to 0 over the rounding at
+        // `a`, then on to `b` by 1, and over the rounding there by 2.
+        let point = |t: f32, around: f32| {
+            let along = t.clamp(0.0, 1.0);
+            let (centre, r) = (a + (b - a) * along, ra + (rb - ra) * along);
+            let (cap, round) = if t < 0.0 { (t, hem) } else { (t - along, 1.0) };
+            let (sin, cos) = (cap * FRAC_PI_2).sin_cos();
+            let (s, c) = (around * TAU).sin_cos();
+            let ring = side * c * cos + front * s * cos * flat;
+            let normal = side * c * cos + front * s * cos / flat + axis * sin / round;
+            let position = centre + (ring + axis * sin * round) * r;
+            let texcoord = Vec2::new(slot + 0.5 * around, (position - a).dot(axis) + limb * 3.0);
+            Vertex {
+                position: position.into(),
+                normal: normal.normalize().into(),
+                texcoord: texcoord.into(),
+            }
+        };
+        let body = &mut self.body;
+        let start = body.indices.len();
+        let first = body.vertices.len() as u32;
+        if let Some((sides, length)) = self.facets {
+            // Rings that are turned against each other by half a facet, with
+            // triangles between them.
+            let rows = ((b - a).length() / length).round().clamp(1.0, 8.0) as u32;
+            let rings: Vec<f32> = [-1.0, -0.5]
+                .into_iter()
+                .chain((0..=rows).map(|i| i as f32 / rows as f32))
+                .chain([1.5, 2.0])
+                .collect();
+            let corner = |ring: usize, i: u32| {
+                let turn = 0.5 * (ring % 2) as f32;
+                point(rings[ring], (i as f32 + turn) / sides as f32)
             };
-            let (sin, cos) = (t * FRAC_PI_2).sin_cos();
-            for segment in 0..=SEGMENTS {
-                let (s, c) = (segment as f32 / SEGMENTS as f32 * TAU).sin_cos();
-                let ring = side * c * cos + front * s * cos * flat;
-                let normal = side * c * cos + front * s * cos / flat + axis * sin / round;
-                let position = centre + (ring + axis * sin * round) * radius;
-                let around = 0.001 + 0.998 * segment as f32 / SEGMENTS as f32;
-                self.vertices.push(Vertex {
-                    position: position.into(),
-                    normal: normal.normalize().into(),
-                    texcoord: Vec2::new(slot + around, along(position)).into(),
-                });
+            let mut facet = 0.0;
+            for ring in 0..rings.len() - 1 {
+                // The corner of the next ring between `i` and `i + 1`.
+                let between = (ring % 2) as u32;
+                for i in 0..sides {
+                    let (p, q) = (corner(ring, i), corner(ring, i + 1));
+                    let r = corner(ring + 1, i + between);
+                    let s = corner(ring + 1, i + between + 1);
+                    for corners in [[p, r, q], [q, r, s]] {
+                        facet += 1.0;
+                        let [x, y, z] = corners.map(|v| Vec3::from(v.position));
+                        let normal = (y - x).cross(z - x);
+                        if normal.length() < 1e-7 {
+                            continue; // at the poles
+                        }
+                        for (k, v) in corners.into_iter().enumerate() {
+                            body.indices.push(body.vertices.len() as u32);
+                            body.marks.push(Mark {
+                                place: [limb, facet, if k == 0 { 0.0 } else { 1.0 }, radius],
+                                axis: axis.into(),
+                                round: v.normal,
+                            });
+                            body.vertices.push(Vertex {
+                                normal: normal.normalize().into(),
+                                ..v
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            let caps = (0..=CAP_ROWS).map(|i| i as f32 / CAP_ROWS as f32);
+            let rings = caps.clone().map(|t| t - 1.0).chain(caps.map(|t| t + 1.0));
+            for t in rings {
+                for segment in 0..=SEGMENTS {
+                    let v = point(t, segment as f32 / SEGMENTS as f32);
+                    body.marks.push(Mark {
+                        place: [limb, 0.0, 0.0, radius],
+                        axis: axis.into(),
+                        round: v.normal,
+                    });
+                    body.vertices.push(v);
+                }
+            }
+            let stride = SEGMENTS + 1;
+            for row in 0..2 * CAP_ROWS + 1 {
+                for segment in 0..SEGMENTS {
+                    let i = first + row * stride + segment;
+                    body.indices
+                        .extend([i, i + stride, i + 1, i + 1, i + stride, i + stride + 1]);
+                }
             }
         }
-        let stride = SEGMENTS + 1;
-        for row in 0..rows - 1 {
-            for segment in 0..SEGMENTS {
-                let i = first + row * stride + segment;
-                self.indices
-                    .extend([i, i + stride, i + 1, i + 1, i + stride, i + stride + 1]);
-            }
+        if !self.fine {
+            body.outlined.extend_from_slice(&body.indices[start..]);
         }
     }
 }
@@ -202,8 +310,11 @@ pub(crate) fn legs(pose: &FigurePose) -> [Leg; 2] {
 }
 
 /// Build the figure standing at the origin and facing +Z.
-pub fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
-    let mut body = Builder::default();
+pub(crate) fn build(pose: &FigurePose, shape: &Shape) -> Body {
+    let mut body = Builder {
+        facets: shape.facets,
+        ..Builder::default()
+    };
     let (stride, phase) = (pose.stride, pose.phase);
 
     for leg in legs(pose) {
@@ -216,24 +327,42 @@ pub fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
     }
 
     // Everything above the hips: it leans, twists against the legs and
-    // breathes. `y` is measured from the hips.
+    // breathes, but the head keeps facing forward. `y` is measured from the
+    // hips.
     let twist = 0.10 * stride * phase.cos();
     let lean = pose.lean + Vec2::new(0.0, 0.035 * stride);
     let place = |p: Vec3| {
         let up = p.y.max(0.0);
-        let turned = Quat::from_rotation_y(twist * (up / 0.45).min(1.0)) * p;
+        let share = (up / 0.45).min(1.0) * ((0.64 - up) / 0.09).clamp(0.0, 1.0);
+        let turned = Quat::from_rotation_y(twist * share) * p;
         let bent = Vec3::new(lean.x, 0.0, lean.y) * up;
         turned + bent + Vec3::new(sway(pose), pose.hips, 0.0)
     };
-    let at = |x: f32, y: f32, z: f32| place(Vec3::new(x, y, z));
+    let slim = shape.width;
+    let at = |x: f32, y: f32, z: f32| place(Vec3::new(x * slim, y, z * slim));
     let chest = 0.004 * pose.breath;
 
     let (drop, width, depth) = HEM;
-    let waist = (at(0.0, 0.12, 0.0), 0.150);
+    let width = width * (0.4 + 0.6 * slim); // the hips stay wide enough for the legs
+    let waist = (at(0.0, 0.12, 0.0), 0.150 * slim);
     body.limb_with_hem((at(0.0, -drop, 0.0), width), waist, depth, 0.12, COAT);
-    body.limb(waist, (at(0.0, 0.41, 0.0), 0.183 + chest), 0.70, COAT);
-    let shoulders = [-1.0, 1.0].map(|side| (at(0.150 * side, 0.475 + chest, -0.005), 0.076));
+    body.limb(
+        waist,
+        (at(0.0, 0.41, 0.0), (0.183 + chest) * slim),
+        0.70,
+        COAT,
+    );
+    let shoulders = [-1.0, 1.0].map(|side| {
+        let (x, y) = (0.150 - 0.2 * shape.slope, 0.475 + chest - shape.slope);
+        (at(x * side, y, -0.005), 0.076 * slim)
+    });
     body.limb(shoulders[0], shoulders[1], 1.0, COAT);
+    if shape.slope > 0.0 {
+        for (x, _) in shoulders {
+            let neck = (at(0.0, 0.525, -0.005), 0.050 * slim);
+            body.limb((x + Vec3::Y * 0.030, 0.050 * slim), neck, 1.0, COAT);
+        }
+    }
     // The open jacket: a shirt that narrows downwards between two lapels.
     body.limb(
         (at(0.0, 0.17, 0.086), 0.034),
@@ -256,9 +385,14 @@ pub fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
         );
     }
     // A scarf, wound once with one end hanging down.
+    let (low, wide) = if shape.neck > 0.0 {
+        (0.020, 0.066) // leaves the long neck free
+    } else {
+        (0.0, 0.078)
+    };
     body.limb(
-        (at(-0.022, 0.538, 0.012), 0.078),
-        (at(0.022, 0.548, 0.012), 0.078),
+        (at(-0.022, 0.538 - low, 0.012), wide),
+        (at(0.022, 0.548 - low, 0.012), wide),
         1.0,
         SCARF,
     );
@@ -272,14 +406,17 @@ pub fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
 
     for (side, shoulder) in [-1.0_f32, 1.0].into_iter().zip(shoulders) {
         // Each arm swings against the leg on its side.
-        let arm = -0.42 * stride * phase.cos() * side - 0.02;
-        let bend = 0.20 + 0.35 * stride;
+        let forward = -phase.cos() * side;
+        let arm = 0.40 * stride * forward - 0.02;
+        // The elbow bends as the arm comes forward, and opens on the way back.
+        let bend = 0.20 + stride * (0.14 + 0.18 * forward);
         let shoulder = shoulder.0 + Vec3::X * side * 0.030;
-        let out = Vec3::X * side * 0.20;
+        let out = Vec3::X * side * 0.17;
         let elbow = shoulder + (swing(arm) + out).normalize() * 0.28;
         let wrist = elbow + (swing(arm + bend) - out * 0.25).normalize() * 0.23;
-        body.limb((shoulder, 0.066), (elbow, 0.051), 1.0, COAT);
-        body.limb((elbow, 0.051), (wrist, 0.043), 1.0, COAT);
+        let thick = 0.3 + 0.7 * slim;
+        body.limb((shoulder, 0.066 * thick), (elbow, 0.051 * thick), 1.0, COAT);
+        body.limb((elbow, 0.051 * thick), (wrist, 0.043 * thick), 1.0, COAT);
         let along = (wrist - elbow).normalize();
         body.limb((wrist - along * 0.02, 0.048), (wrist, 0.048), 1.0, COAT);
         let hand = wrist + along * 0.075;
@@ -327,90 +464,128 @@ pub fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
         SHOES,
     );
 
-    head(&mut body, at);
-    (body.vertices, body.indices)
-}
-
-fn head(body: &mut Builder, at: impl Fn(f32, f32, f32) -> Vec3) {
-    // Neck, skull, cheeks and jaw.
+    // The head sits on the neck, which may be longer, and leans to one side.
+    let base = Vec3::new(0.0, 0.62, 0.012);
+    let (wide, long) = shape.face;
+    let tilt = Quat::from_rotation_z(shape.tilt);
+    let above = |x: f32, y: f32, z: f32| {
+        let p = (Vec3::new(x, y, z) - base) * Vec3::new(wide, long, wide);
+        let p = base + tilt * p + Vec3::Y * shape.neck;
+        place(p)
+    };
+    let thin = if shape.neck > 0.0 { 0.84 } else { 1.0 };
     body.limb(
-        (at(0.0, 0.52, 0.0), 0.050),
-        (at(0.0, 0.64, 0.012), 0.048),
+        (at(0.0, 0.52, 0.0), 0.050 * thin),
+        (above(0.0, 0.64, 0.012), 0.048 * thin),
         1.0,
         SKIN,
     );
-    body.limb(
+    head(&mut body, above, wide, shape.mask);
+    body.body
+}
+
+/// `wide` scales the thickness of everything.
+fn head(body: &mut Builder, at: impl Fn(f32, f32, f32) -> Vec3, wide: f32, mask: bool) {
+    let mut limb = |(a, ra): (Vec3, f32), (b, rb): (Vec3, f32), flat: f32, slot: f32| {
+        // Outlines would hide the small things in the face.
+        body.fine = ra.max(rb) < 0.02;
+        body.limb((a, ra * wide), (b, rb * wide), flat, slot);
+    };
+    // Skull, cheeks and jaw.
+    limb(
         (at(0.0, 0.70, 0.016), 0.079),
         (at(0.0, 0.757, 0.006), 0.086),
         1.0,
-        SKIN,
+        FACE,
     );
-    body.limb(
+    limb(
         (at(0.0, 0.642, 0.052), 0.037),
         (at(0.0, 0.70, 0.038), 0.064),
         1.0,
-        SKIN,
+        FACE,
     );
-    body.limb(
-        (at(0.0, 0.722, 0.096), 0.010),
+    // The nose, in one line with the brow on a mask.
+    let bridge = if mask {
+        (0.738, 0.0075)
+    } else {
+        (0.722, 0.010)
+    };
+    limb(
+        (at(0.0, bridge.0, 0.096), bridge.1),
         (at(0.0, 0.690, 0.114), 0.015),
         1.0,
-        SKIN,
+        FACE,
     );
     for side in [-1.0, 1.0] {
-        body.limb(
+        limb(
             (at(0.080 * side, 0.690, 0.0), 0.014),
             (at(0.084 * side, 0.715, -0.004), 0.018),
             1.0,
-            SKIN,
+            FACE,
         );
-        // Eyes in shadow under the brows.
-        body.limb(
-            (at(0.026 * side, 0.714, 0.087), 0.0090),
-            (at(0.040 * side, 0.713, 0.0815), 0.0090),
-            1.0,
-            HAIR,
-        );
-        body.limb(
-            (at(0.018 * side, 0.737, 0.092), 0.0070),
-            (at(0.050 * side, 0.739, 0.079), 0.0060),
+        if mask {
+            // Dark almonds with something pale and blank in them.
+            limb(
+                (at(0.020 * side, 0.713, 0.088), 0.0130),
+                (at(0.058 * side, 0.717, 0.0690), 0.0095),
+                1.0,
+                HAIR,
+            );
+            limb(
+                (at(0.026 * side, 0.713, 0.0965), 0.0095),
+                (at(0.050 * side, 0.716, 0.0830), 0.0075),
+                1.0,
+                EYES,
+            );
+        } else {
+            // Eyes in shadow under the brows.
+            limb(
+                (at(0.026 * side, 0.714, 0.087), 0.0090),
+                (at(0.040 * side, 0.713, 0.0815), 0.0090),
+                1.0,
+                EYES,
+            );
+        }
+        limb(
+            (at(0.020 * side, 0.7475, 0.091), 0.0060),
+            (at(0.052 * side, 0.7390, 0.078), 0.0055),
             1.0,
             HAIR,
         );
         // Hair over the ears.
-        body.limb(
+        limb(
             (at(0.068 * side, 0.715, -0.030), 0.030),
             (at(0.060 * side, 0.785, 0.010), 0.040),
             1.0,
             HAIR,
         );
     }
-    body.limb(
+    limb(
         (at(-0.017, 0.658, 0.0855), 0.0065),
         (at(0.017, 0.658, 0.0855), 0.0065),
         1.0,
         SCARF,
     );
     // Hair: the back of the head, a parting to one side, and a knot.
-    body.limb(
+    limb(
         (at(0.0, 0.690, -0.042), 0.076),
         (at(0.0, 0.775, -0.020), 0.092),
         1.0,
         HAIR,
     );
-    body.limb(
+    limb(
         (at(-0.045, 0.812, 0.040), 0.040),
         (at(0.010, 0.826, 0.030), 0.044),
         1.0,
         HAIR,
     );
-    body.limb(
+    limb(
         (at(0.030, 0.822, 0.030), 0.040),
         (at(0.062, 0.785, 0.034), 0.030),
         1.0,
         HAIR,
     );
-    body.limb(
+    limb(
         (at(0.0, 0.735, -0.130), 0.034),
         (at(0.0, 0.775, -0.128), 0.040),
         1.0,
@@ -422,6 +597,12 @@ fn head(body: &mut Builder, at: impl Fn(f32, f32, f32) -> Vec3) {
 mod tests {
     use super::*;
     use crate::gait::{Gait, SPEED};
+    use crate::look::{LOOKS, PLAIN};
+
+    fn build(pose: &FigurePose) -> (Vec<Vertex>, Vec<u32>) {
+        let body = super::build(pose, &PLAIN.shape);
+        (body.vertices, body.indices)
+    }
 
     /// Standing, setting off, walking, turning around and stopping.
     fn poses() -> Vec<FigurePose> {
@@ -471,11 +652,86 @@ mod tests {
     }
 
     #[test]
+    fn every_look_has_a_sound_body_that_fits_between_the_walls() {
+        for look in &LOOKS {
+            for pose in poses().iter().step_by(30) {
+                let body = super::build(pose, &look.shape);
+                assert_eq!(body.marks.len(), body.vertices.len());
+                assert!(
+                    body.outlined.len().is_multiple_of(3)
+                        && body.outlined.len() < body.indices.len()
+                );
+                let xyz = body.vertices.iter().map(|v| Vec3::from(v.position));
+                let low = xyz.clone().map(|p| p.y).fold(f32::MAX, f32::min);
+                assert!((-1e-3..0.02).contains(&low), "{:?}: {low}", look.styles);
+                if pose.stride == 0.0 {
+                    let width = xyz.map(|p| p.x.abs()).fold(0.0, f32::max);
+                    assert!(width < HALF_WIDTH, "{:?}: {width}", look.styles);
+                }
+                for t in body.indices.chunks_exact(3) {
+                    let corner = |k: usize| Vec3::from(body.vertices[t[k] as usize].position);
+                    let face = (corner(1) - corner(0)).cross(corner(2) - corner(0));
+                    // The poles have no area, and only facets have one normal.
+                    let round: Vec3 = (0..3)
+                        .map(|k| Vec3::from(body.marks[t[k] as usize].round))
+                        .sum();
+                    let out = face.normalize_or_zero().dot(round.normalize_or_zero());
+                    assert!(
+                        face.length() < 1e-7 || out > 0.0,
+                        "{:?}: inward",
+                        look.styles
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_mask_has_a_longer_neck_and_face() {
+        let top = |shape: &Shape| {
+            let body = super::build(&FigurePose::default(), shape);
+            let ys = body.vertices.iter().map(|v| v.position[1]);
+            ys.fold(0.0, f32::max)
+        };
+        let mask = LOOKS.iter().find(|l| l.shape.mask).unwrap();
+        assert!(top(&mask.shape) > top(&PLAIN.shape) + 0.1);
+    }
+
+    #[test]
     fn the_figure_is_as_wide_as_the_walls_expect() {
         let (vertices, _) = build(&FigurePose::default());
         let widths = vertices.iter().map(|v| v.position[0].abs());
         let width = widths.fold(0.0, f32::max);
         assert!((HALF_WIDTH - 0.03..HALF_WIDTH).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn the_head_faces_forward_while_the_shoulders_turn() {
+        // How far the vertices of `slot` in this range of heights have moved
+        // backwards on one side and forwards on the other.
+        let turned = |pose: &FigurePose, slot: f32, low: f32, high: f32| {
+            let still = FigurePose {
+                phase: 0.25 * TAU,
+                ..*pose
+            };
+            let (now, then) = (build(pose).0, build(&still).0);
+            let vertices = now.iter().zip(&then).filter(|(v, _)| {
+                let up = v.position[1] - pose.hips;
+                v.texcoord[0].floor() == slot && (low..high).contains(&up)
+            });
+            vertices
+                .map(|(v, w)| (v.position[2] - w.position[2]).abs())
+                .fold(0.0, f32::max)
+        };
+        let pose = FigurePose {
+            stride: 1.0,
+            ..FigurePose::default()
+        };
+        assert!(turned(&pose, HAIR, 0.66, 0.90) < 1e-4, "the head turns");
+        assert!(
+            turned(&pose, COAT, 0.42, 0.55) > 0.01,
+            "the shoulders do not"
+        );
     }
 
     #[test]

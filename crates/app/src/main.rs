@@ -1,3 +1,4 @@
+mod click;
 mod room;
 
 use std::sync::Arc;
