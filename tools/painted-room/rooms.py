@@ -27,14 +27,15 @@ import tempfile
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.geometry import tessellate_polygon
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import export_passes as kit  # noqa: E402
 
 HEIGHT = 2.9
 WALL = 0.2
-# All rooms share one camera angle and scale, so a figure is the same size in
-# each of them.
+# All rooms share one camera angle, and those indoors one scale, so a figure is
+# the same size in each of them.
 FORWARD = Vector((-0.594444, 0.62029, -0.511739)).normalized()
 ORTHO_SCALE = 14.0
 # How far below the floor the ground outside the windows lies.
@@ -71,25 +72,63 @@ COLOURS = {
     "street": (0.10, 0.11, 0.14),
     "water": (0.05, 0.08, 0.12),
     "glass": (0.12, 0.26, 0.20),
+    "cobbles": (0.29, 0.28, 0.36),
+    "sea": (0.05, 0.14, 0.18),
+    "roofing": (0.13, 0.15, 0.21),
+    "slate": (0.18, 0.21, 0.30),
+    "limestone": (0.50, 0.46, 0.38),
+    "moss": (0.20, 0.27, 0.11),
+    "gravel": (0.22, 0.19, 0.18),
+    "copper": (0.18, 0.40, 0.34),
+    "sail": (0.52, 0.19, 0.08),
+    "red paint": (0.50, 0.09, 0.06),
+    "blue paint": (0.09, 0.22, 0.38),
+    "green paint": (0.08, 0.25, 0.19),
+    "cream paint": (0.70, 0.61, 0.42),
+    "coal": (0.05, 0.05, 0.06),
+    "blossom": (0.75, 0.40, 0.48),
+    "red glass": (0.80, 0.07, 0.05),
+    "blue glass": (0.06, 0.18, 0.80),
+    "gold glass": (0.90, 0.58, 0.08),
+    "green glass": (0.08, 0.50, 0.24),
+    "violet glass": (0.45, 0.12, 0.62),
 }
 _materials = {}
 # How unsteadily a light layer burns, as a share of its brightness.
 FLICKER = {"stove": 0.16, "lamp": 0.02}
 
 
-def mat(name, glow=0.0, layer=None):
+def mat(name, glow=0.0, layer=None, hue=(1.0, 0.62, 0.25)):
     """`glow` makes it shine by that much, as part of a light layer."""
-    key = (name, glow)
+    key = (name, glow, layer, hue)
     if key not in _materials:
         made = kit.material(name, COLOURS[name])
         if glow:
             for node in made.node_tree.nodes:
                 if node.type == "BSDF_PRINCIPLED":
-                    node.inputs["Emission Color"].default_value = (1.0, 0.62, 0.25, 1.0)
+                    node.inputs["Emission Color"].default_value = (*hue, 1.0)
                     node.inputs["Emission Strength"].default_value = glow
             made["glow"], made["layer"] = glow, layer
         _materials[key] = made
     return _materials[key]
+
+
+def stained_glass(name):
+    """A pane that shines where the sun is behind it, and colours its light."""
+    made = mat(name, glow=1.6, layer="sun", hue=COLOURS[name])
+    tree = made.node_tree
+    if "Transparent BSDF" not in tree.nodes:
+        shown = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        output = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL")
+        through = tree.nodes.new("ShaderNodeBsdfTransparent")
+        through.inputs["Color"].default_value = (*COLOURS[name], 1.0)
+        mix = tree.nodes.new("ShaderNodeMixShader")
+        path = tree.nodes.new("ShaderNodeLightPath")
+        tree.links.new(path.outputs["Is Camera Ray"], mix.inputs[0])
+        tree.links.new(through.outputs[0], mix.inputs[1])
+        tree.links.new(shown.outputs[0], mix.inputs[2])
+        tree.links.new(mix.outputs[0], output.inputs["Surface"])
+    return made
 
 
 class Prop:
@@ -174,6 +213,50 @@ class Prop:
             faces += [(0, 2 + i, 2 + j), (1, 2 + j, 2 + i)]
         return self._part([base, tip, *ring], faces, material)
 
+    def solid(self, vertices, faces, material):
+        """A closed shape whose faces all wind the same way round."""
+        volume = 0.0
+        for face in faces:
+            a = Vector(vertices[face[0]])
+            for i in range(1, len(face) - 1):
+                volume += a.dot(Vector(vertices[face[i]]).cross(Vector(vertices[face[i + 1]])))
+        if volume < 0:
+            faces = [tuple(reversed(f)) for f in faces]
+        return self._part(vertices, faces, material)
+
+    def plate(self, outline, low, high, material, holes=(), plane="xy"):
+        """A flat shape with holes, as thick as from `low` to `high`.
+
+        `plane` names the two axes the outline is drawn in. The third is the
+        one it is thick along: a wall in "xz" reaches from y = low to y = high.
+        """
+        place = {
+            "xy": lambda a, b, c: (a, b, c),
+            "xz": lambda a, b, c: (a, c, b),
+            "yz": lambda a, b, c: (c, a, b),
+        }[plane]
+
+        def area(ring):
+            return sum(p[0] * q[1] - q[0] * p[1] for p, q in zip(ring, [*ring[1:], ring[0]]))
+
+        rings = [list(outline) if area(outline) > 0 else list(reversed(outline))]
+        rings += [list(h) if area(h) < 0 else list(reversed(h)) for h in holes]
+        flat = [p for ring in rings for p in ring]
+        n = len(flat)
+        faces = []
+        for t in tessellate_polygon([[Vector((*p, 0)) for p in ring] for ring in rings]):
+            if area([flat[i] for i in t]) < 0:
+                t = tuple(reversed(t))
+            faces += [tuple(n + i for i in t), tuple(reversed(t))]
+        first = 0
+        for ring in rings:
+            for i in range(len(ring)):
+                a, b = first + i, first + (i + 1) % len(ring)
+                faces.append((a, b, n + b, n + a))
+            first += len(ring)
+        vertices = [place(*p, c) for c in (low, high) for p in flat]
+        return self.solid(vertices, faces, material)
+
     def build(self, scene):
         c, s = math.cos(self.turn), math.sin(self.turn)
         placed = [
@@ -191,18 +274,21 @@ class Prop:
 
 
 class Room:
-    """A floor and two back walls, centred on the origin."""
+    """A floor and two back walls, centred on the origin. A place outdoors has
+    no `floor` here and brings its own."""
 
-    def __init__(self, scene, width, depth, floor):
+    def __init__(self, scene, width, depth, floor=None):
         kit.clear_scene(scene)
         _materials.clear()
         self.scene = scene
         self.x, self.y = width / 2, depth / 2
-        self.box("Floor", (0, 0, -0.05), (width, depth, 0.1), floor)
+        if floor:
+            self.box("Floor", (0, 0, -0.05), (width, depth, 0.1), floor)
         self.north, self.west = [], []
         self.moods = []
         self.doors = []
         self.weather = []
+        self.water = []  # names of the objects that are water
 
     def prop(self, name, at=(0, 0), turn=0.0, z=0.0):
         return Prop(name, at, turn, z)
@@ -319,12 +405,13 @@ class Room:
         return place(depth * 0.55, (door[0] + door[1]) / 2 + slant * 1.1, 1.2)
 
     def threshold(self, edge, along, floor):
-        """The strip of floor at the open front where a figure walks in."""
+        """The strip of floor at an open edge where a figure walks in."""
         u0, u1 = along
         if edge == "south":
             centre, size = ((u0 + u1) / 2, -self.y - 0.35, -0.05), (u1 - u0, 0.7, 0.1)
         else:
-            centre, size = (self.x + 0.35, (u0 + u1) / 2, -0.05), (0.7, u1 - u0, 0.1)
+            side = 1 if edge == "east" else -1
+            centre, size = (side * (self.x + 0.35), (u0 + u1) / 2, -0.05), (0.7, u1 - u0, 0.1)
         self.box("Threshold", centre, size, floor)
 
     # Light
@@ -361,7 +448,7 @@ class Room:
     def mood(self, name, air=None, **weights):
         """A setting of the lights: how strong each layer is, as one number or
         as red, green and blue. Layers that are not named stay as rendered.
-        `air` sets haze, dust, rain and snow, each from 0 to 1."""
+        `air` sets haze, fog, dust, rain and snow, each from 0 to 1."""
         self.moods.append((name, weights, air or {}))
 
     def falls(self, kind, low, high):
@@ -383,15 +470,16 @@ class Room:
             low, high = (-self.x - depth, -self.y), (-self.x - near, self.y + corner)
             self.falls(kind, (*low, GROUND), (*high, HEIGHT))
 
-    def door(self, to, at, out, width=1.1):
+    def door(self, to, at, out, width=1.1, by=()):
         """A figure that crosses the line at `at` in the direction `out` goes to
-        the room called `to`, and arrives at the door there that leads back."""
-        self.doors.append({"to": to, "at": at, "out": out, "width": width})
+        the room called `to`, and arrives at the door there that leads back. A
+        click on one of the objects called `by` leads there too."""
+        self.doors.append({"to": to, "at": at, "out": out, "width": width, "by": list(by)})
 
-    def camera(self):
-        """Centre the room, thresholds included, in the shared view."""
+    def camera(self, scale=ORTHO_SCALE):
+        """Centre the room, thresholds included, in a view `scale` metres wide."""
         data = bpy.data.cameras.new(kit.CAMERA_NAME)
-        data.type, data.ortho_scale = "ORTHO", ORTHO_SCALE
+        data.type, data.ortho_scale = "ORTHO", scale
         data.clip_start, data.clip_end = 0.1, 100.0
         cam = bpy.data.objects.new(kit.CAMERA_NAME, data)
         self.scene.collection.objects.link(cam)
@@ -406,9 +494,9 @@ class Room:
         ]
         us, vs = [p.dot(right) for p in shown], [p.dot(up) for p in shown]
         width, height = max(us) - min(us), max(vs) - min(vs)
-        view_height = ORTHO_SCALE * 9 / 16
-        print(f"room fills {width / ORTHO_SCALE:.0%} x {height / view_height:.0%} of the picture")
-        if width > ORTHO_SCALE or height > view_height:
+        view_height = scale * 9 / 16
+        print(f"room fills {width / scale:.0%} x {height / view_height:.0%} of the picture")
+        if width > scale or height > view_height:
             sys.exit("error: the room does not fit in the picture")
         middle = right * (max(us) + min(us)) / 2 + up * (max(vs) + min(vs)) / 2
         cam.location = middle - forward * 20.0
@@ -481,6 +569,8 @@ def spill(room, name, at, size, material, seed):
         rim.append((at[0] + size[0] * r * math.cos(a), at[1] + size[1] * r * math.sin(a), 0.01))
     faces = [(20, k, (k + 1) % 20) for k in range(20)]
     kit.add_mesh(room.scene, name, [*rim, (*at, 0.012)], faces, mat(material))
+    if material in ("water", "sea"):
+        room.water.append(name)
 
 
 def picture(room, name, wall, u, z, size, material):
@@ -748,6 +838,7 @@ def printshop(scene):
     room.prop("Bucket", (1.5, -1.15)).tube(
         (0, 0, 0.004), (0, 0, 0.3), 0.12, steel, 0.165, segments=20
     ).build(scene)
+    room.water.append("BucketWater")
     room.prop("BucketWater", (1.5, -1.15), z=0.3).tube(
         (0, 0, 0), (0, 0, 0.004), 0.145, mat("water")
     ).build(scene)
@@ -758,6 +849,7 @@ def printshop(scene):
     room.lamp("LampPress", "lamp", (-0.85, 0.25, 1.82), 130)
     room.lamp("LampDoor", "doors", (2.0, -3.9, 1.6), 25)
     room.door("lounge", (2.0, -3.2), (0, -1))
+    room.door("rooftop", (1.35, 1.7), (0, 1), width=0.7, by=["Ladder"])
     room.falls_outside("rain", "north")
     room.falls("drip", (1.5, -1.15, 0.304), (1.5, -1.15, HEIGHT))
     room.mood("Night", dict(rain=1.0, haze=0.7))
@@ -1012,14 +1104,23 @@ def export_light(room, args):
         f.write("\n")
 
 
-ROOMS = {"lounge": lounge, "printshop": printshop, "glasshouse": glasshouse}
-TITLES = {"lounge": "Lounge", "printshop": "Print shop", "glasshouse": "Glasshouse"}
+ROOMS = {
+    "lounge": ("Lounge", lounge),
+    "printshop": ("Print shop", printshop),
+    "glasshouse": ("Glasshouse", glasshouse),
+}
 
 
 def describe_room(room, title):
     """What a viewer needs to know about the room besides its passes."""
     inside = {"low": (-room.x, -room.y, 0), "high": (room.x, room.y, HEIGHT)}
-    return {"title": title, "doors": room.doors, "inside": inside, "weather": room.weather}
+    return {
+        "title": title,
+        "doors": room.doors,
+        "inside": inside,
+        "weather": room.weather,
+        "water": room.water,
+    }
 
 
 def remove_old_light(folder):
@@ -1031,9 +1132,9 @@ def remove_old_light(folder):
             os.remove(os.path.join(folder, name))
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="rooms.py", add_help=False)
-    parser.add_argument("--room", choices=ROOMS, required=True)
+def main(rooms=ROOMS):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--room", choices=rooms, required=True)
     ours, rest = parser.parse_known_args(kit.script_args())
     args = kit.parse_args(rest)
     if args.demo_room:
@@ -1041,11 +1142,12 @@ def main():
     if args.overlay:
         sys.exit(0 if kit.overlay(args) else 1)
     scene = bpy.context.scene
-    room = ROOMS[ours.room](scene)
+    title, build = rooms[ours.room]
+    room = build(scene)
     remove_old_light(args.out)
     kit.export(args)
     with open(os.path.join(args.out, "room.json"), "w") as f:
-        json.dump(describe_room(room, TITLES[ours.room]), f, indent=2)
+        json.dump(describe_room(room, title), f, indent=2)
         f.write("\n")
     if not args.skip_colour:
         export_light(room, args)

@@ -25,6 +25,7 @@ Outputs, all at the render resolution with row 0 at the top:
     normals.png     world-space surface normals, (n * 0.5 + 0.5) * 255
     shadow.png      sun visibility: 255 lit, 0 in shadow or facing away
     ids.png         one flat colour per object; scene.json maps colours to names
+    materials.png   the same for materials
     edges.png       guide lines (object outlines and creases), black on transparent
     outlines.png    object outlines only, the mask the overlay check scores against
     blockout.obj    the blockout geometry, Y up (obj = blender x, z, -y)
@@ -413,7 +414,8 @@ def cast_passes(scene, cam, sun, width, height):
     normal = np.zeros((height, width, 3), dtype=np.float32)
     lit = np.zeros((height, width), dtype=np.uint8)
     object_index = np.full((height, width), -1, dtype=np.int32)
-    names = {}
+    material_index = np.full((height, width), -1, dtype=np.int32)
+    names, materials, faces = {}, {}, {}
 
     ray_cast = scene.ray_cast
     for y in range(height):
@@ -429,7 +431,7 @@ def cast_passes(scene, cam, sun, width, height):
                 cos_angle = direction.dot(forward)
                 origin = eye + direction * (near / cos_angle)
                 reach = (far - near) / cos_angle
-            hit, location, n, _, obj, _ = ray_cast(depsgraph, origin, direction, distance=reach)
+            hit, location, n, face, obj, _ = ray_cast(depsgraph, origin, direction, distance=reach)
             if not hit:
                 continue
             if n.dot(direction) > 0:
@@ -438,10 +440,25 @@ def cast_passes(scene, cam, sun, width, height):
             normal[y, x] = n
             idx = names.setdefault(obj.name, len(names))
             object_index[y, x] = idx
+            if obj.name not in faces:
+                faces[obj.name] = face_materials(obj.evaluated_get(depsgraph), materials)
+            material_index[y, x] = faces[obj.name][face]
             if n.dot(to_light) > 0:
-                blocked = ray_cast(depsgraph, location + n * bias, to_light)[0]
+                start = location + n * bias
+                while True:
+                    blocked, there, _, _, by, _ = ray_cast(depsgraph, start, to_light)
+                    if not blocked or not by.get("glass"):
+                        break
+                    start = there + to_light * bias
                 lit[y, x] = 0 if blocked else 255
-    return depth, normal, lit, object_index, list(names), to_light
+    return depth, normal, lit, object_index, list(names), material_index, list(materials), to_light
+
+
+def face_materials(obj, known):
+    """The number of the material of every face, by `known`, which it adds to."""
+    slots = [slot.material.name if slot.material else "" for slot in obj.material_slots] or [""]
+    numbers = [known.setdefault(name, len(known)) for name in slots]
+    return [numbers[min(p.material_index, len(numbers) - 1)] for p in obj.data.polygons]
 
 
 # --- Derived images -------------------------------------------------------------
@@ -461,6 +478,14 @@ def id_colours(names):
         used.add(colour)
         colours[name] = colour
     return colours
+
+
+def write_materials(path, material_index, materials):
+    """Save which material is where. Returns the names by their colours."""
+    colours = id_colours(materials)
+    palette = np.array([colours[n] for n in materials] + [(0, 0, 0)], dtype=np.uint8)
+    write_png(path, palette[material_index])
+    return {"#%02x%02x%02x" % colours[n]: n for n in sorted(materials)}
 
 
 def outline_mask(depth, object_index):
@@ -592,10 +617,15 @@ def render_colour(scene, cam, path, samples):
 
 
 def export_obj(path):
+    """All geometry but the glass, which lets light through: an object with a
+    custom property called `glass`."""
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in bpy.context.scene.objects:
+        obj.select_set(obj.type == "MESH" and not obj.get("glass"))
     try:
         bpy.ops.wm.obj_export(
             filepath=os.path.abspath(path),
-            export_selected_objects=False,
+            export_selected_objects=True,
             export_materials=False,
             export_uv=False,
             forward_axis="NEGATIVE_Z",
@@ -629,9 +659,8 @@ def export(args):
 
     warn_viewport_render_differences(scene)
     started = time.time()
-    depth, normal, lit, object_index, names, to_light = cast_passes(
-        scene, cam, sun, args.width, args.height
-    )
+    passes = cast_passes(scene, cam, sun, args.width, args.height)
+    depth, normal, lit, object_index, names, material_index, materials, to_light = passes
     print(f"cast {args.width}x{args.height} rays in {time.time() - started:.1f} s")
     hit = np.isfinite(depth)
     if not hit.any():
@@ -655,6 +684,7 @@ def export(args):
     colours = id_colours(names)
     palette = np.array([colours[n] for n in names] + [(0, 0, 0)], dtype=np.uint8)
     write_png(out("ids.png"), palette[object_index])  # index -1 picks the last entry
+    material_colours = write_materials(out("materials.png"), material_index, materials)
 
     outlines = outline_mask(depth, object_index)
     lines = outlines | crease_mask(normal, object_index)
@@ -732,6 +762,13 @@ def export(args):
             "file": "ids.png",
             "encoding": "8-bit RGB flat colour per object; (0, 0, 0) = no geometry.",
             "objects": {"#%02x%02x%02x" % colours[n]: n for n in sorted(names)},
+            # Foliage and the like, which the painting scripts give no outlines.
+            "fine": [n for n in sorted(names) if scene.objects[n].get("fine")],
+        },
+        "materials": {
+            "file": "materials.png",
+            "encoding": "8-bit RGB flat colour per material; (0, 0, 0) = no geometry.",
+            "materials": material_colours,
         },
         "edges": {
             "file": "edges.png",

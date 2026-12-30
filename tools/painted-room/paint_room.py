@@ -44,7 +44,8 @@ import tempfile
 import time
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from impasto import borders, codes_of, things_of
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 BASE = ("Tongyi-MAI/Z-Image-Turbo", "f332072aa78be7aecdf3ee76d5c247082da564a6")
@@ -92,6 +93,13 @@ def pad(img, padded, offset):
 def guide(passes, kind, size):
     out, padded, off = canvas(passes, size)
     lines = Image.open(f"{passes}/edges.png").convert("RGBA").getchannel("A")
+    if os.path.exists(f"{passes}/materials.png"):
+        # Lines between two colours of one object as well.
+        ids = codes_of(f"{passes}/ids.png")
+        seams = Image.fromarray(
+            (borders(things_of(passes, ids)) & ~borders(ids)).astype(np.uint8) * 255
+        )
+        lines = ImageChops.lighter(lines, seams)
     if out != lines.size:  # keep one-pixel lines when shrinking
         lines = (
             lines.filter(ImageFilter.MaxFilter(3))
@@ -267,12 +275,12 @@ def strokes(passes, size, render="colour.png", seed=7, brush=None):
     # Stronger colour than the render has, and shadows that lean to violet.
     vivid = grey + (source - grey) * b["vivid"] + (1 - grey / 255) ** 2 * np.array([6, -6, 20])
     vivid = vivid + np.array(b["tint"])
-    ids = np.asarray(Image.open(f"{passes}/ids.png").convert("RGB")).astype(np.int32)
-    ids = ids @ np.array([65536, 256, 1])
+    ids = codes_of(f"{passes}/ids.png")
+    things = things_of(passes, ids)
     n = np.asarray(Image.open(f"{passes}/normals.png").convert("RGB")).astype(np.float32) - 127.5
     side = np.abs(n).argmax(-1)  # 0: faces along x, 1: along y, 2: up
     sun = np.asarray(Image.open(f"{passes}/shadow.png").convert("L")) > 127
-    parts = ids * 6 + side * 2 + (sun if render == "colour.png" else 0)
+    parts = things * 6 + side * 2 + (sun if render == "colour.png" else 0)
     with open(f"{passes}/scene.json") as f:
         info = json.load(f)
     names = {int(code[1:], 16): name for code, name in info["ids"]["objects"].items()}
@@ -289,7 +297,7 @@ def strokes(passes, size, render="colour.png", seed=7, brush=None):
     starts = np.flatnonzero(np.r_[True, flat_parts[1:] != flat_parts[:-1]])
     width = ids.shape[1]
     for first, last in zip(starts, np.r_[starts[1:], len(order)]):
-        code, facing = flat_parts[first] // 6, flat_parts[first] % 6 // 2
+        code, facing = ids.ravel()[order[first]], flat_parts[first] % 6 // 2
         area = last - first
         if code == 0 or area < 60:
             continue
@@ -433,7 +441,8 @@ def style_spec(room, wanted, size="full"):
     for name in names:
         style = dict(kit["styles"][name])
         parts = (style.pop("opening"), kit["rooms"][room], kit["light"], style.pop("look"))
-        prompt = " ".join((*parts, kit["end"]))
+        end = kit["end_outdoors" if room in kit["outdoors"] else "end"]
+        prompt = " ".join((*parts, end))
         jobs.append({"name": name, "prompt": prompt, "size": size, **style})
         jobs[-1]["render"] = "colour-even.png"
     return {"prompt": jobs[0]["prompt"], "jobs": jobs}

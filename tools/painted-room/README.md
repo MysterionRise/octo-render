@@ -92,6 +92,7 @@ All images are at the canvas size, with row 0 at the top. `scene.json` repeats e
 | `normals.png` | World-space face normals, turned toward the camera | 8-bit RGB, `(n * 0.5 + 0.5) * 255`; (128, 128, 128) = no geometry |
 | `shadow.png` | Sun visibility | 8-bit grey: 255 lit; 0 in shadow, facing away from the sun, or no geometry |
 | `ids.png` | One flat colour per object | 8-bit RGB; `scene.json` maps each colour to an object name; black = no geometry |
+| `materials.png` | One flat colour per material | The same for materials. The painting scripts use it to keep the colours of one object apart, such as the stripes of a lighthouse |
 | `edges.png` | Guide layer for the painter | RGBA: object outlines, depth jumps over 2% and creases over 25°, black on transparent |
 | `outlines.png` | Object outlines only | 8-bit grey mask; the overlay check scores against it |
 | `blockout.obj` | The blockout geometry | Y up: obj (x, y, z) = Blender (x, z, -y) |
@@ -121,9 +122,28 @@ cargo run --release -p octo-app -- --room rooms/lounge --relight
 
 The rooms are connected: walk through a door, and the figure comes out in the next room. A door to a room that has not been exported yet stays closed. L changes the light. `--relight` shows `painting.png` in each room's folder, or else the first of its styles, or else the evenly lit render `colour-even.png`.
 
+`places.py` adds four more in the same way, most of them outdoors:
+
+| Place | Light | Weather | How to get there |
+| --- | --- | --- | --- |
+| `rooftop` | Night, moonlight, grey dawn | Rain all around the figure, puddles | Up the ladder in the print shop |
+| `quay` | Dusk, mist, rainy night | Mist over open water | Down the fire escape from the roof |
+| `station` | Fog, first sun, night | Fog around a steam train | Along the road from the quay |
+| `abbey` | Morning, rain, candlelight | Sunbeams through stained glass | By boat from the jetty |
+
+```bash
+for place in rooftop quay station abbey; do
+  blender --background --python tools/painted-room/places.py -- --room $place --out rooms/$place --samples 96
+done
+```
+
+Glass lets the sun through and colours it: an object with the custom property `glass` is in the picture, but casts no shadow and is not part of `blockout.obj`.
+
+The custom property `fine` marks foliage, candles and the like: `scene.json` lists those objects, and the painting scripts leave most of their outlines out, because lines around every leaf would turn the whole tree black.
+
 ### Styles
 
-`styles.json` describes these three rooms and eight styles to paint them in: loose oil, palette knife, swirling, weathered, gouache, ink wash, fauvist and pastel. Any style goes with any room:
+`styles.json` describes these seven places and eight styles to paint them in: loose oil, palette knife, swirling, weathered, gouache, ink wash, fauvist and pastel. Any style goes with any room:
 
 ```bash
 # One style, several (a,d) or all of them, in rooms/lounge/styles/
@@ -135,7 +155,38 @@ The rooms are connected: walk through a door, and the figure comes out in the ne
 
 The viewer finds all paintings in the `styles` folders. The keys 1 to 9 switch between them in the order of their names, 0 goes back to each room's own painting, and `--style loose-oil` starts in one. The chosen style stays when the figure goes to another room.
 
-To add a style, add it to `styles.json`: `opening` and `look` are the start and the end of the prompt, and the rest are settings for `paint_room.py`. To add a room, build it in `rooms.py`, which writes the evenly lit render that the styles start from, and add its description to `styles.json` under the name of its folder.
+`--styles` puts only the styles you name on the keys, in that order:
+
+```
+cargo run --release -p octo-app -- --room rooms/lounge --relight \
+  --styles monet,turner,cubist,cubist-bold,matisse,modigliani,starry,arles
+```
+
+The figure is painted to match: each of the looks below also has colours, brush marks and outlines for the figure, and some change its build, such as the facets of the Cubist looks and the long neck and blank eyes of `modigliani`. The viewer picks the look by the name of the painting's file. They are in `crates/renderer/src/look.rs`; paintings in other styles get the plain figure. Marks have fixed places on the body, so they do not flicker when it walks.
+
+Light, water and weather follow the painter too, in rooms with changing light:
+
+- **Light** falls in the painter's own strokes: small dabs for `monet`, veils of mist for `turner`, planes for the Cubists, flat cut shapes for `matisse`, and rings of dashes around the lamps for `starry`. Shadows and bright light take the painter's colours. A stroke never runs over the edge of the object it lies on.
+- **Water** has ripples and mirrored light in the painter's colours. `"water"` in a room's `room.json` names the objects that are water, and `rooms.py` fills it in.
+- **Fog** lies on the ground in slow banks, thicker far away, and hides the figure too. It comes in two colours of the painter's: lilac and rose dabs for `monet`, gold for `turner`, panes of clear and dull glass for the Cubists, and layers of cut paper for `matisse`. `haze` is something else: it only shows where light falls through the air.
+- **Rain, snow, drips and dust** are marks of the same brush: splinters, paper cut-outs, thin lines or small stars.
+
+Only water, weather, fog and the rings of light move. All other strokes stay where they are.
+
+The image model grinds thick strokes and facets down to a tidy illustration, whatever the prompt says. Two scripts paint those looks over a finished painting instead, in under a minute and without the model. Everything stays where the room has it, because strokes and facets end at the edges of the objects. They need only NumPy and Pillow:
+
+```
+# flowing, short, broad, monet, turner, gauguin, modigliani, matisse, starry or arles;
+# --help lists the settings
+.venv-paint/bin/python tools/painted-room/impasto.py \
+  rooms/lounge rooms/lounge/styles/e-gouache.png rooms/lounge/styles/m-turner.png --look turner
+
+# muted or bold
+.venv-paint/bin/python tools/painted-room/cubist.py \
+  rooms/lounge rooms/lounge/styles/e-gouache.png rooms/lounge/styles/n-cubist.png --look muted
+```
+
+To add a style, add it to `styles.json`: `opening` and `look` are the start and the end of the prompt, and the rest are settings for `paint_room.py`. To add a room, build it in `rooms.py` or `places.py`, which writes the evenly lit render that the styles start from, and add its description to `styles.json` under the name of its folder.
 
 Besides the passes above, the script writes these files:
 
@@ -143,8 +194,8 @@ Besides the passes above, the script writes these files:
 | --- | --- |
 | `colour-even.png` | The room under even, white light from everywhere: what the painter paints over |
 | `light-NAME.png` | What one light, or a group of them, adds to the room: linear 16-bit RGB, relative to the even light. 65535 stands for the layer's `peak` |
-| `lights.json` | The layers with their `peak`, flicker, and the positions and strengths of their lamps; and the moods, which set the strength of each layer and how much haze, dust, rain and snow is in the air |
-| `room.json` | Title, doors to other rooms, the space between the walls, and the places where rain or snow falls |
+| `lights.json` | The layers with their `peak`, flicker, and the positions and strengths of their lamps; and the moods, which set the strength of each layer and how much haze, fog, dust, rain and snow is in the air |
+| `room.json` | Title, doors to other rooms and the objects that belong to them (`by`), the space between the walls, and the places where rain or snow falls |
 
 - **Light:** the viewer multiplies the painting by the sum of the layers, each as strong as the mood says. Moods fade into each other over 4 seconds. Bright light is held back so that the paint keeps its colour.
 - **The figure in that light:** the sun and each lamp light it, past the room's walls and furniture, and it casts a shadow for each. A lamp's shadow is that of an upright rod with soft edges, not of the figure's exact shape.
@@ -164,6 +215,8 @@ Busy or flat styles can match every outline and still get "too soft or too busy 
 
 ## Walking around the painted room
 
+Click on the floor, and the figure finds its way there around the furniture. A click on something solid leads next to it, and one on a doorway leads through it. So does one on whatever belongs to a door, such as the ladder in the print shop or the boat at the quay. Hold the button to lead the figure along. A mark in the painter's manner shows where it is going. WASD and the arrow keys work as well, and take over at once.
+
 ```bash
 cargo run --release -p octo-app -- --room room-passes --painting room-passes/paintings/demo-room.png --at 0.25,1.35
 ```
@@ -172,7 +225,7 @@ cargo run --release -p octo-app -- --room room-passes --painting room-passes/pai
 
 WASD or the arrow keys walk, and Esc quits. Without `--painting`, the viewer shows `colour.png`, so a blockout can be tried before it is painted. `--shot out.png` saves one picture without opening a window, and `--help` lists the other options.
 
-`--route` walks by script, and `--film` saves that as raw frames for ffmpeg:
+`--route` walks by script, and `--film` saves that as raw frames for ffmpeg. `X,Y` walks straight to a place on the floor, and `click:X,Y` clicks on that pixel of the picture:
 
 ```bash
 cargo run --release -p octo-app -- --room rooms/lounge --relight --at 0.2,-0.6 \
