@@ -684,7 +684,6 @@ def station(scene):
     room.sun((0.46, -0.66, 0.42), 2.0, (1.0, 0.80, 0.58), angle=4.0)
     room.sky((0.60, 0.68, 0.82), 0.6)
     room.door("quay", (-5.8, -0.8), (-1, 0))
-    room.falls("rain", (-room.x, -room.y, 0), (room.x, room.y, 3.2))
     room.mood("Fog", dict(haze=0.8, fog=0.55), sun=0.12, lamp=0.6, windows=0.6)
     room.mood(
         "First sun",
@@ -876,7 +875,6 @@ def abbey(scene):
     room.sky((0.42, 0.55, 0.72), 0.32)
     room.door("quay", (1.5, -1.65), (1, 0), width=0.8, by=["RowingBoat"])
     room.falls("rain", (-x, -y, 0), (x, y, 4.4))
-    room.falls("snow", (-x, -y, 0), (x, y, 4.4))
     room.mood("Morning light", dict(haze=1.0, dust=0.8), candles=0.6)
     room.mood("Rain", dict(rain=1.0, haze=0.5), sun=0, sky=(1.5, 1.7, 1.9))
     room.mood("Candlelight", dict(haze=0.9), sun=(0.10, 0.16, 0.34), sky=(0.22, 0.3, 0.55),

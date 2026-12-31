@@ -494,9 +494,11 @@ class Room:
         ]
         us, vs = [p.dot(right) for p in shown], [p.dot(up) for p in shown]
         width, height = max(us) - min(us), max(vs) - min(vs)
-        view_height = scale * 9 / 16
-        print(f"room fills {width / scale:.0%} x {height / view_height:.0%} of the picture")
-        if width > scale or height > view_height:
+        # Blender's scale is that of the longer side.
+        across, down = self.scene.render.resolution_x, self.scene.render.resolution_y
+        view = [scale * side / max(across, down) for side in (across, down)]
+        print(f"room fills {width / view[0]:.0%} x {height / view[1]:.0%} of the picture")
+        if width > view[0] or height > view[1]:
             sys.exit("error: the room does not fit in the picture")
         middle = right * (max(us) + min(us)) / 2 + up * (max(vs) + min(vs)) / 2
         cam.location = middle - forward * 20.0
@@ -1142,6 +1144,7 @@ def main(rooms=ROOMS):
     if args.overlay:
         sys.exit(0 if kit.overlay(args) else 1)
     scene = bpy.context.scene
+    scene.render.resolution_x, scene.render.resolution_y = args.width, args.height
     title, build = rooms[ours.room]
     room = build(scene)
     remove_old_light(args.out)

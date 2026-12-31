@@ -44,7 +44,7 @@ import tempfile
 import time
 
 import numpy as np
-from impasto import borders, codes_of, things_of
+from impasto import borders, codes_of, fine_parts, things_of
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -336,6 +336,7 @@ def strokes(passes, size, render="colour.png", seed=7, brush=None):
         lines = Image.open(f"{passes}/edges.png").convert("RGBA").getchannel("A")
         lines = lines.filter(ImageFilter.MaxFilter(2 * (b["contour"] // 2) + 1))
         lines = np.asarray(lines.filter(ImageFilter.GaussianBlur(0.7)), dtype=np.float32) / 255
+        lines = lines * (1 - 0.8 * fine_parts(passes))
         img += (rgb(b["ink"]) - img) * 0.85 * lines[..., None]
     flat = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
     return pad(flat.resize(out, Image.LANCZOS), padded, off)

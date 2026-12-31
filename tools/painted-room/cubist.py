@@ -135,7 +135,7 @@ def repaint(passes, painting, o, seed=3):
     with open(f"{passes}/scene.json") as f:
         camera = json.load(f)["camera"]
     along = [np.arctan2(-camera["up"][k], camera["right"][k]) for k in range(3)]
-    whole = Image.open(painting).convert("RGB").resize((W, H), Image.LANCZOS)
+    whole = impasto.load(painting, (W, H))
     src = np.asarray(whole.filter(ImageFilter.MedianFilter(5)), np.float32)
     src = {"muted": muted, "bold": bold}[o.look](src).astype(np.float32)
     accents = [rgb(c) for c in o.accents.split(",")]
@@ -226,11 +226,13 @@ def main():
     parser.add_argument("painting", help="a finished, evenly lit painting of it")
     parser.add_argument("out", help="the new painting")
     parser.add_argument("--look", choices=LOOKS, default="muted")
+    parser.add_argument("--overwrite", action="store_true", help="replace a finished painting")
     args = parser.parse_args()
+    impasto.can_save(args.out, args.painting, args.overwrite)
     start = time.time()
     o = argparse.Namespace(look=args.look, **LOOKS[args.look])
     picture, count = repaint(args.passes, args.painting, o)
-    picture.save(args.out)
+    impasto.save(picture, args.out)
     print(f"{args.out}: {count} facets in {time.time() - start:.0f} s")
 
 

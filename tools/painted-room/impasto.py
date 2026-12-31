@@ -20,6 +20,7 @@ under it ends, so everything stays where the room has it.
 import argparse
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -295,6 +296,37 @@ def twice(a):
     return np.repeat(np.repeat(a, S, 0), S, 1)
 
 
+def can_save(out, painting, overwrite):
+    """Stop, before any work is done, if the new painting can't be saved."""
+    if os.path.splitext(out)[1].lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        sys.exit(f"error: {out}: the name of the new painting must end in .png, .jpg or .webp")
+    if not os.path.isfile(painting):
+        sys.exit(f"error: there is no painting {painting}")
+    if not os.path.isdir(os.path.dirname(out) or "."):
+        sys.exit(f"error: there is no folder {os.path.dirname(out)}")
+    if os.path.exists(out):
+        if os.path.samefile(out, painting):
+            sys.exit(f"error: {out} is the painting to start from; give the new one another name")
+        if not overwrite:
+            sys.exit(f"error: {out} exists already; --overwrite paints it again")
+
+
+def save(picture, out):
+    """Save under another name first, so that a run that stops leaves no half file."""
+    name, ending = os.path.splitext(out)
+    picture.save(f"{name}.part{ending}")
+    os.replace(f"{name}.part{ending}", out)
+
+
+def load(painting, size):
+    """A painting at the size of the room's passes."""
+    picture = Image.open(painting).convert("RGB")
+    if abs(picture.width / picture.height * size[1] / size[0] - 1) > 0.01:
+        shapes = f"{picture.width}x{picture.height}, not {size[0]}x{size[1]}"
+        sys.exit(f"error: {painting} has another shape than the room's passes: {shapes}")
+    return picture.resize(size, Image.LANCZOS)
+
+
 def rgb(code):
     return np.array([int(code[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.float32)
 
@@ -324,9 +356,8 @@ def things_of(passes, ids):
 
 def repaint(passes, painting, o, seed=3, pieces=None, lean=None):
     rng = np.random.default_rng(seed)
-    src = painting if isinstance(painting, Image.Image) else Image.open(painting).convert("RGB")
     W, H = Image.open(f"{passes}/ids.png").size
-    src = src.resize((W, H), Image.LANCZOS)
+    src = painting if isinstance(painting, Image.Image) else load(painting, (W, H))
     fine = np.asarray(src.filter(ImageFilter.GaussianBlur(1.2)), dtype=np.float32)
     calm = src.filter(ImageFilter.MedianFilter(9)).filter(ImageFilter.GaussianBlur(2.5))
     calm = np.asarray(calm, dtype=np.float32)
@@ -404,6 +435,7 @@ def repaint(passes, painting, o, seed=3, pieces=None, lean=None):
         paint = tint * (dim if o.shadow else 1)
         calm, fine = (mix(c, paint, leaf * o.leaves) for c in (calm, fine))
         parts = parts + (leaf > 0.5) * (parts.max() + 1)
+    tone = calm
     if o.mist:
         veil, tone = mist(W, H, ids, o, np.random.default_rng(seed + 1))
         calm = calm + (tone - calm) * veil
@@ -802,7 +834,7 @@ def foliage(ids, side, info, rng):
     """Large cut-out leaves on walls and rugs: where they are, and their colours."""
     H, W = ids.shape
     camera = info["camera"]
-    scale = W / camera["ortho_scale"]
+    scale = max(W, H) / camera["ortho_scale"]
     names = {int(k[1:], 16): v for k, v in info["ids"]["objects"].items()}
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     leaf, tint = np.zeros((H, W), np.float32), np.zeros((H, W, 3), np.float32)
@@ -918,17 +950,25 @@ def main():
     parser.add_argument("painting", help="a finished, evenly lit painting of it")
     parser.add_argument("out", help="the new painting")
     parser.add_argument("--look", choices=LOOKS, default="flowing")
+    parser.add_argument("--overwrite", action="store_true", help="replace a finished painting")
     for name, (value, text) in SETTINGS.items():
         parser.add_argument(f"--{name}", type=float, help=f"{text} ({value} in flowing)")
     for name, (_, text) in TEXTS.items():
-        parser.add_argument(f"--{name}", help=text)
+        choices = ("none", *GRADES) if name == "grade" else None
+        parser.add_argument(f"--{name}", choices=choices, help=text)
     args = vars(parser.parse_args())
     passes, painting, out, look = (args.pop(k) for k in ("passes", "painting", "out", "look"))
+    can_save(out, painting, args.pop("overwrite"))
     o = settings(look, **{k: v for k, v in args.items() if v is not None})
     o.glow = o.glow or GLOW.get(os.path.basename(os.path.normpath(passes)), "0.5,0.3")
+    if len(o.glow.split(",")) != 2:
+        parser.error("--glow takes two numbers, such as 0.5,0.3")
+    for name in ("dab", "length", "cover"):
+        if getattr(o, name) <= 0:
+            parser.error(f"--{name} must be more than 0")
     start = time.time()
     picture, made = repaint(passes, painting, o)
-    picture.save(out)
+    save(picture, out)
     print(f"{out}: {made} dabs in {time.time() - start:.0f} s")
 
 

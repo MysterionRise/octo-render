@@ -442,7 +442,9 @@ def cast_passes(scene, cam, sun, width, height):
             object_index[y, x] = idx
             if obj.name not in faces:
                 faces[obj.name] = face_materials(obj.evaluated_get(depsgraph), materials)
-            material_index[y, x] = faces[obj.name][face]
+            known = faces[obj.name]
+            # What geometry nodes make has more faces than the object itself.
+            material_index[y, x] = known[face] if face < len(known) else known[0]
             if n.dot(to_light) > 0:
                 start = location + n * bias
                 while True:
@@ -458,7 +460,9 @@ def face_materials(obj, known):
     """The number of the material of every face, by `known`, which it adds to."""
     slots = [slot.material.name if slot.material else "" for slot in obj.material_slots] or [""]
     numbers = [known.setdefault(name, len(known)) for name in slots]
-    return [numbers[min(p.material_index, len(numbers) - 1)] for p in obj.data.polygons]
+    # Curves and texts have no polygons, nor has a mesh saved in Edit Mode.
+    polygons = getattr(obj.data, "polygons", ())
+    return [numbers[min(p.material_index, len(numbers) - 1)] for p in polygons] or numbers[:1]
 
 
 # --- Derived images -------------------------------------------------------------
@@ -619,9 +623,9 @@ def render_colour(scene, cam, path, samples):
 def export_obj(path):
     """All geometry but the glass, which lets light through: an object with a
     custom property called `glass`."""
-    bpy.ops.object.select_all(action="DESELECT")
-    for obj in bpy.context.scene.objects:
-        obj.select_set(obj.type == "MESH" and not obj.get("glass"))
+    # Every type of object: curves and collection instances are geometry too.
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(not obj.get("glass"))
     try:
         bpy.ops.wm.obj_export(
             filepath=os.path.abspath(path),
@@ -763,7 +767,7 @@ def export(args):
             "encoding": "8-bit RGB flat colour per object; (0, 0, 0) = no geometry.",
             "objects": {"#%02x%02x%02x" % colours[n]: n for n in sorted(names)},
             # Foliage and the like, which the painting scripts give no outlines.
-            "fine": [n for n in sorted(names) if scene.objects[n].get("fine")],
+            "fine": [n for n in sorted(names) if bpy.data.objects[n].get("fine")],
         },
         "materials": {
             "file": "materials.png",

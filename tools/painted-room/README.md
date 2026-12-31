@@ -139,7 +139,7 @@ done
 
 Glass lets the sun through and colours it: an object with the custom property `glass` is in the picture, but casts no shadow and is not part of `blockout.obj`.
 
-The custom property `fine` marks foliage, candles and the like: `scene.json` lists those objects, and the painting scripts leave most of their outlines out, because lines around every leaf would turn the whole tree black.
+The custom property `fine` marks foliage, candles and the like: `scene.json` lists those objects, and the painting scripts draw most of their outlines faintly or not at all, because lines around every leaf would turn the whole tree black. The guide image for the model still has them all.
 
 ### Styles
 
@@ -173,7 +173,7 @@ Light, water and weather follow the painter too, in rooms with changing light:
 
 Only water, weather, fog and the rings of light move. All other strokes stay where they are.
 
-The image model grinds thick strokes and facets down to a tidy illustration, whatever the prompt says. Two scripts paint those looks over a finished painting instead, in under a minute and without the model. Everything stays where the room has it, because strokes and facets end at the edges of the objects. They need only NumPy and Pillow:
+The image model grinds thick strokes and facets down to a tidy illustration, whatever the prompt says. Two scripts paint those looks over a finished painting instead, in under a minute and without the model. Everything stays where the room has it, because strokes and facets end at the edges of the objects. They need only NumPy and Pillow, and keep a finished painting unless you add `--overwrite`:
 
 ```
 # flowing, short, broad, monet, turner, gauguin, modigliani, matisse, starry or arles;
@@ -215,7 +215,7 @@ Busy or flat styles can match every outline and still get "too soft or too busy 
 
 ## Walking around the painted room
 
-Click on the floor, and the figure finds its way there around the furniture. A click on something solid leads next to it, and one on a doorway leads through it. So does one on whatever belongs to a door, such as the ladder in the print shop or the boat at the quay. Hold the button to lead the figure along. A mark in the painter's manner shows where it is going. WASD and the arrow keys work as well, and take over at once.
+Click on the floor, and the figure finds its way there around the furniture. A click on something solid leads next to it, and one on a doorway leads through it. So does one on whatever belongs to a door, such as the ladder in the print shop or the boat at the quay, with `--relight`. Hold the button to lead the figure along. A mark in the painter's manner shows where it is going. WASD and the arrow keys work as well, and take over at once.
 
 ```bash
 cargo run --release -p octo-app -- --room room-passes --painting room-passes/paintings/demo-room.png --at 0.25,1.35
