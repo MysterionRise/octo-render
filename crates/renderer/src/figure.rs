@@ -164,8 +164,11 @@ impl Builder {
         slot: f32,
     ) {
         let axis = (b - a).normalize_or(Vec3::Y);
-        // Any side direction works, but keep it on X so that `flat` acts on Z.
-        let side = (Vec3::X - axis * axis.x).normalize_or(Vec3::Z);
+        // Keep the side on X so that `flat` acts on Z. A limb that lies along X
+        // itself takes Z, or its skin would spin around with every step.
+        let along_x = axis.x.abs() > 0.9;
+        let hint = if along_x { Vec3::Z } else { Vec3::X };
+        let side = (hint - axis * axis.dot(hint)).normalize();
         let front = side.cross(axis);
         self.limbs += 1.0;
         let limb = self.limbs;
@@ -511,8 +514,8 @@ fn head(body: &mut Builder, at: impl Fn(f32, f32, f32) -> Vec3, wide: f32, mask:
         (0.722, 0.010)
     };
     limb(
-        (at(0.0, bridge.0, 0.096), bridge.1),
         (at(0.0, 0.690, 0.114), 0.015),
+        (at(0.0, bridge.0, 0.096), bridge.1),
         1.0,
         FACE,
     );
@@ -648,6 +651,26 @@ mod tests {
                     .sum();
                 assert!(face.dot(normal) > 0.0, "inward face at {a}");
             }
+        }
+    }
+
+    #[test]
+    fn no_part_of_the_skin_jumps_while_the_figure_walks() {
+        // Brush marks and facets have their places on the skin, by vertex.
+        let mut gait = Gait::new(Vec2::ZERO, 0.0);
+        let (dt, mut z) = (1.0 / 240.0, 0.0);
+        let mut before: Option<Vec<Vec3>> = None;
+        for step in 0..480 {
+            z += SPEED * dt;
+            gait.update(Vec2::new(0.0, z), Vec2::Y * SPEED, 0.0, dt);
+            let (vertices, _) = build(&gait.pose(Vec3::ZERO, 0.0));
+            let skin: Vec<_> = vertices.iter().map(|v| Vec3::from(v.position)).collect();
+            if let Some(before) = before {
+                let moved = before.iter().zip(&skin).map(|(a, b)| a.distance(*b));
+                let most = moved.fold(0.0, f32::max);
+                assert!(most < 0.04, "{most} m in step {step}");
+            }
+            before = Some(skin);
         }
     }
 

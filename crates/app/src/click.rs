@@ -7,8 +7,12 @@ use octo_renderer::walk::WalkMap;
 
 /// How high a doorway is, for the mouse.
 const DOORWAY: f32 = 2.1;
+/// How far below the floor the way behind a door may lie, such as stairs.
+const STAIRS: f32 = 0.6;
 /// How far behind a door things still belong to it.
 const BEHIND: f32 = 2.5;
+/// Where the figure lines up with a door, in metres in front of it.
+const IN_FRONT: f32 = 0.35;
 /// How far past a door the figure heads, to be sure to go through.
 const PAST: f32 = 0.6;
 /// The figure gives up after so many seconds without getting closer.
@@ -51,7 +55,11 @@ impl Target {
             let aside = |p: Vec3| (flat(p) - door.at).perp_dot(door.out).abs();
             let wide = door.width / 2.0;
             // The mat or the passage behind the door.
-            if seen.is_some_and(|p| (0.02..BEHIND).contains(&past(p)) && aside(p) < wide + 0.1) {
+            if seen.is_some_and(|p| {
+                (0.02..BEHIND).contains(&past(p))
+                    && (-STAIRS..DOORWAY).contains(&(p.y - floor_y))
+                    && aside(p) < wide + 0.1
+            }) {
                 return true;
             }
             // The doorway itself, seen from inside the room with nothing in
@@ -85,7 +93,8 @@ impl Target {
 pub struct Journey {
     /// The points still to walk to, the next one last.
     points: Vec<Vec2>,
-    through_door: bool,
+    /// The door that it leads through at the end.
+    pub door: Option<Door>,
     /// The shortest way that was left so far, and for how long.
     left: f32,
     waited: f32,
@@ -101,20 +110,31 @@ impl Journey {
         let mut points = match target {
             Target::Spot(at) => map.route(from, *at),
             Target::Door(door) => {
-                let before = door.at - door.out * 0.35;
-                let mut points = map.route(from, before);
                 // Not every door has room behind it: some lead up a ladder.
-                let room = (1..=10).rev().map(|i| door.out * PAST * i as f32 / 10.0);
-                let mut ends = room.map(|past| door.at + past);
-                let end = ends.find(|end| map.is_clear(before, *end));
-                points.push(end.unwrap_or(door.at + door.out * PAST));
-                points
+                let behind = |start: Vec2| {
+                    let room = (1..=10).rev().map(|i| door.out * PAST * i as f32 / 10.0);
+                    let mut ends = room.map(|past| door.at + past);
+                    ends.find(|end| map.is_clear(start, *end) && door.crossed(start, *end))
+                };
+                // Whoever stands in front of it already goes straight on.
+                let near = (from - door.at).dot(door.out) > -IN_FRONT;
+                if let Some(end) = behind(from).filter(|_| near) {
+                    vec![end]
+                } else {
+                    let before = door.at - door.out * IN_FRONT;
+                    let mut points = map.route(from, before);
+                    points.push(behind(before).unwrap_or(door.at + door.out * PAST));
+                    points
+                }
             }
         };
         points.reverse();
         (!points.is_empty()).then_some(Journey {
             points,
-            through_door: matches!(target, Target::Door(_)),
+            door: match target {
+                Target::Spot(_) => None,
+                Target::Door(door) => Some(door.clone()),
+            },
             left: f32::INFINITY,
             waited: 0.0,
             narrow: false,
@@ -146,8 +166,12 @@ impl Journey {
         // Head for the next point but one as soon as the way there is easy.
         while let [.., after, next] = self.points[..] {
             let close = at.distance(next);
-            let there = close < 0.03 || close < 0.12 && map.is_clear(at, after);
-            if !there && !map.is_easy(at, after) {
+            // Only the last step of the way to a door may lead out.
+            let inside = self.points.len() > 2 || self.door.is_none();
+            let stays = !inside || !map.leads_out(at, after);
+            let there = close < 0.03 || close < 0.12 && stays && map.is_clear(at, after);
+            let easy = stays && map.is_easy(at, after);
+            if !(there || easy) {
                 break;
             }
             self.points.pop();
@@ -155,7 +179,7 @@ impl Journey {
         }
         let next = *self.points.last()?;
         let braking = velocity.length_squared() / (2.0 * PUSH_OFF);
-        if self.points.len() == 1 && !self.through_door && at.distance(next) < 0.04 + braking {
+        if self.points.len() == 1 && self.door.is_none() && at.distance(next) < 0.04 + braking {
             return None;
         }
         let rest: f32 = self.points.windows(2).map(|p| p[0].distance(p[1])).sum();
@@ -166,14 +190,14 @@ impl Journey {
             self.waited += dt;
             self.narrow |= self.waited > 0.2;
         }
-        if self.waited > 0.3 && left < 0.16 && !self.through_door {
+        if self.waited > 0.3 && left < 0.16 && self.door.is_none() {
             return None; // as good as there
         }
         if self.waited > 0.5 && self.plans < PLANS {
             // It was pushed off its way. Look for a new one from here.
             self.plans += 1;
             (self.left, self.waited) = (f32::INFINITY, 0.0);
-            let end = usize::from(self.through_door);
+            let end = usize::from(self.door.is_some());
             let mut points = map.route(at, self.points[end.min(self.points.len() - 1)]);
             points.reverse();
             self.points.truncate(end);
@@ -190,6 +214,7 @@ mod tests {
     use glam::Mat4;
     use octo_asset::room::RoomCamera;
     use octo_core::{FaceVertex, Model};
+    use std::f32::consts::PI;
 
     const SIZE: u32 = 200;
 
@@ -338,6 +363,20 @@ mod tests {
         ] {
             assert_eq!(door(at(&room, x, y, z)), None, "{x},{y},{z}");
         }
+        // Something in front of the opening, such as a screen, is not the door.
+        let mut screened = self::room();
+        let opening = screen(&room, Vec3::new(0.0, 1.0, -3.0));
+        let pixel = opening.y as usize * SIZE as usize + opening.x as usize;
+        screened.depth[pixel] = opening.z - 0.02;
+        assert_eq!(door(at(&screened, 0.0, 1.0, -3.0)), None);
+        // Nor is a roof or a wall far above the way out, or water below it.
+        for y in [2.6, -1.5] {
+            let mut room = self::room();
+            let above = screen(&room, Vec3::new(0.0, y, -3.6));
+            let pixel = above.y as usize * SIZE as usize + above.x as usize;
+            room.depth[pixel] = above.z;
+            assert_eq!(door(at(&room, 0.0, y, -3.6)), None, "{y} m up");
+        }
     }
 
     /// Walk from `from` to `target`. Returns where the figure stops and how
@@ -445,5 +484,41 @@ mod tests {
         ladder.at = Vec2::new(-1.6, -2.65);
         assert!(!map.is_free(ladder.at + ladder.out * 0.2));
         assert!(gets_through(&map, &ladder));
+        // Whoever stands right in front of it does not step back first.
+        let from = ladder.at - ladder.out * 0.1;
+        let mut journey = Journey::new(&map, from, &Target::Door(ladder.clone())).unwrap();
+        let mut body = Body::new(from, PI);
+        for _ in 0..300 {
+            let before = body.at;
+            journey.walk(&mut body, &map, 1.0 / 60.0);
+            if ladder.crossed(before, body.at) {
+                return;
+            }
+            assert!((body.at - before).dot(ladder.out) >= 0.0, "at {before}");
+        }
+        panic!("stays at {}", body.at);
+    }
+
+    #[test]
+    fn the_way_to_a_spot_leads_around_a_door() {
+        // One in the middle of the floor, with a way around it on both sides.
+        let mut room = room();
+        room.doors[1].at = Vec2::new(0.0, 1.5);
+        let door = &room.doors[1];
+        let mut map = WalkMap::new(&room.blockout, &room.camera, 0.2, 1.75);
+        map.doors.clone_from(&room.doors);
+        for (from, to) in [([0.2, 0.9], [0.1, 2.75]), ([-2.0, 0.8], [0.9, 2.7])] {
+            let (from, to) = (Vec2::from(from), Vec2::from(to));
+            let mut body = Body::new(from, 0.0);
+            let mut journey = Journey::new(&map, from, &Target::Spot(to)).unwrap();
+            for _ in 0..900 {
+                let before = body.at;
+                if !journey.walk(&mut body, &map, 1.0 / 60.0) {
+                    break;
+                }
+                assert!(!door.crossed(before, body.at), "at {before} to {to}");
+            }
+            assert!(body.at.distance(to) < 0.25, "{from} to {to}: {}", body.at);
+        }
     }
 }

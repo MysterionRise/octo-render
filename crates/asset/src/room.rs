@@ -159,8 +159,12 @@ impl Door {
     /// Whether a step from `from` to `to` goes out through this door.
     pub fn crossed(&self, from: Vec2, to: Vec2) -> bool {
         let side = |p: Vec2| (p - self.at).dot(self.out);
-        let along = (to - self.at).perp_dot(self.out).abs();
-        side(from) <= 0.0 && side(to) > 0.0 && along <= self.width / 2.0
+        let (start, end) = (side(from), side(to));
+        if start > 0.0 || end <= 0.0 {
+            return false;
+        }
+        let there = from.lerp(to, start / (start - end));
+        (there - self.at).perp_dot(self.out).abs() <= self.width / 2.0
     }
 }
 
@@ -545,6 +549,50 @@ fn paint_shadows(
     (out, average)
 }
 
+/// Give light to the few pixels a render leaves black where nearly everything
+/// around them on the same object is lit, such as where two bars of a window run
+/// through each other. A stroke of light that started there would be black.
+fn fill_specks(pixels: &mut [u16], ids: &[u8], width: usize) {
+    const REACH: usize = 3;
+    let height = ids.len() / 3 / width;
+    let id = |i: usize| &ids[i * 3..i * 3 + 3];
+    let level = |i: usize| *pixels[i * 4..i * 4 + 3].iter().max().unwrap() as u32;
+    let mut found = Vec::new();
+    for i in 0..width * height {
+        let (x, y) = (i % width, i / width);
+        // Specks have a rim that is not quite black.
+        let lit = |near: usize| id(near) == id(i) && level(near) > 4 * level(i);
+        let (left, right) = (x.saturating_sub(REACH), (x + REACH).min(width - 1));
+        let (top, bottom) = (y.saturating_sub(REACH), (y + REACH).min(height - 1));
+        let sides = [
+            y * width + left,
+            y * width + right,
+            top * width + x,
+            bottom * width + x,
+        ];
+        if id(i) == [0; 3] || !sides.into_iter().any(lit) {
+            continue;
+        }
+        let (mut sum, mut bright, mut all) = ([0_u32; 3], 0, 0);
+        for near in (top..=bottom).flat_map(|v| (left..=right).map(move |u| v * width + u)) {
+            all += (id(near) == id(i)) as u32;
+            if lit(near) {
+                bright += 1;
+                for (s, p) in sum.iter_mut().zip(&pixels[near * 4..]) {
+                    *s += *p as u32;
+                }
+            }
+        }
+        // Thin shadows are longer than this and stay.
+        if bright * 5 >= all * 4 {
+            found.push((i, sum.map(|s| (s / bright) as u16)));
+        }
+    }
+    for (i, light) in found {
+        pixels[i * 4..i * 4 + 3].copy_from_slice(&light);
+    }
+}
+
 /// Read `lights.json`, using `open` to read the picture of each layer. `lit`
 /// is not 0 where the sun reaches a pixel.
 fn load_lights(
@@ -669,18 +717,20 @@ fn surfaces(
     water: &[[u8; 3]],
     doors: &HashMap<[u8; 3], u8>,
 ) -> Vec<u8> {
-    let mut numbers = HashMap::from([([0; 3], 0)]);
+    let mut numbers = HashMap::from([([0; 3], 0_u8)]);
     let pixels = ids.chunks_exact(3).zip(normals.chunks_exact(3));
     pixels
         .flat_map(|(id, normal)| {
             let id = [id[0], id[1], id[2]];
-            let next = numbers.len() as u8;
+            let next = u8::try_from(numbers.len()).unwrap_or(u8::MAX);
             let number = *numbers.entry(id).or_insert(next);
-            // Two bits per axis tell flat sides from each other and leave
-            // round things in one piece.
+            // Two bits per axis tell flat sides from each other, and cut round
+            // things into a few pieces.
             let facing = normal.iter().fold(0, |code, n| code << 2 | n >> 6);
             let door = doors.get(&id).copied().unwrap_or(0);
-            [number, facing, water.contains(&id) as u8, door]
+            // Water has rings on top, not on the side where it is cut off.
+            let top = normal[2] >= 192;
+            [number, facing, (top && water.contains(&id)) as u8, door]
         })
         .collect()
 }
@@ -810,6 +860,11 @@ pub fn load_room(passes: &Path, painting: &Path, relight: bool) -> Result<Room, 
             .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
         (layers, moods) = load_lights(&text, &lit, |file| sized(&passes.join(file)))
             .map_err(|e| format!("'{}': {e}", path.display()))?;
+        std::thread::scope(|threads| {
+            for layer in &mut layers {
+                threads.spawn(|| fill_specks(&mut layer.pixels, &ids, width as usize));
+            }
+        });
         // The sun is a layer of its own here, so nothing has to be repainted.
         (vec![0; painting.len()], Vec3::ONE)
     } else {
@@ -884,12 +939,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn black_specks_get_light_but_shadows_stay() {
+        let (width, height) = (40, 20);
+        // An object on the left, another one on the right.
+        let object = |x: usize| if x < 20 { [9, 9, 9] } else { [50, 9, 9] };
+        let ids: Vec<u8> = (0..width * height)
+            .flat_map(|i| object(i % width))
+            .collect();
+        let speck = |x: usize, y: usize| (5..8).contains(&x) && (9..11).contains(&y);
+        // A shadow two pixels wide, and an object without any light but one pixel.
+        let shadow = |x: usize, _: usize| (14..16).contains(&x);
+        let mut pixels: Vec<u16> = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                let dark = speck(x, y) || shadow(x, y) || x >= 20;
+                let rim = speck(x, y) && x == 5;
+                let v = match dark {
+                    true => 90 * rim as u16,
+                    false => 1000 + 10 * y as u16,
+                };
+                [v, v / 2, v / 4, u16::MAX]
+            })
+            .collect();
+        let before = pixels.clone();
+        fill_specks(&mut pixels, &ids, width);
+        for i in 0..width * height {
+            let (x, y) = (i % width, i / width);
+            let (was, now) = (&before[i * 4..i * 4 + 4], &pixels[i * 4..i * 4 + 4]);
+            if speck(x, y) {
+                assert!((1000..1150).contains(&now[0]), "{now:?} at {x}, {y}");
+                assert!(now[1].abs_diff(now[0] / 2) < 5 && now[3] == u16::MAX);
+            } else {
+                assert_eq!(was, now, "{x}, {y}");
+            }
+        }
+    }
+
+    #[test]
     fn surfaces_tell_objects_sides_and_water_apart() {
         let (wall, pond) = ([200, 90, 90], [90, 90, 200]);
         let ids = [[0; 3], wall, wall, pond, wall].concat();
-        let (up, east) = ([128, 255, 128], [255, 128, 128]);
+        // Up is Blender's +Z, the third number.
+        let (up, east) = ([128, 128, 255], [255, 128, 128]);
         // The third pixel is off by one step, as in a rounded picture.
-        let normals = [[128; 3], up, [129, 254, 128], up, east].concat();
+        let normals = [[128; 3], up, [129, 128, 254], up, east].concat();
         let doors = HashMap::from([(wall, 2)]);
         let found = surfaces(&ids, &normals, &[pond], &doors);
         let of = |i: usize| &found[i * 4..i * 4 + 4];
@@ -899,6 +992,14 @@ mod tests {
         assert_ne!(of(1)[0], of(3)[0]);
         assert_eq!([1, 3, 4].map(|i| of(i)[2]), [0, 1, 0]);
         assert_eq!([0, 1, 3].map(|i| of(i)[3]), [0, 2, 0]);
+        // Where a pond is cut off, its side shows no rings.
+        let cut = surfaces(
+            &[pond, pond].concat(),
+            &[up, east].concat(),
+            &[pond],
+            &doors,
+        );
+        assert_eq!([cut[2], cut[6]], [1, 0]);
     }
 
     fn camera(projection: &str) -> Camera {

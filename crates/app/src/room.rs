@@ -203,7 +203,8 @@ struct Walker {
 
 impl Walker {
     fn new(room: &Room, at: Option<Vec2>, facing: Option<f32>) -> Result<Self, String> {
-        let map = WalkMap::new(&room.blockout, &room.camera, figure::HALF_WIDTH, HEIGHT);
+        let mut map = WalkMap::new(&room.blockout, &room.camera, figure::HALF_WIDTH, HEIGHT);
+        map.doors.clone_from(&room.doors);
         let wanted = at.unwrap_or(Vec2::ZERO);
         let start = map
             .nearest_free(wanted)
@@ -234,8 +235,18 @@ impl Walker {
 
     /// The same along `journey`. Returns whether that goes on.
     fn follow(&mut self, journey: &mut Journey, dt: f32) -> bool {
-        let faced = self.body.heading;
+        let Body {
+            at: before,
+            heading: faced,
+            ..
+        } = self.body;
         let on = journey.walk(&mut self.body, &self.map, dt);
+        let after = self.body.at;
+        let carried_out = |door: &Door| door.crossed(before, after);
+        if journey.door.is_none() && self.map.doors.iter().any(carried_out) {
+            // Its turn is too wide. It turns on the spot instead.
+            (self.body.at, self.body.velocity) = (before, Vec2::ZERO);
+        }
         if on {
             self.moved(faced, dt);
         }
@@ -277,7 +288,8 @@ struct Lights {
     from: (Vec<Vec3>, Air),
     /// How far the change has come, from 0 to 1.
     fade: f32,
-    time: f32,
+    /// In seconds. An `f32` would stop counting single frames after a day.
+    time: f64,
 }
 
 impl Lights {
@@ -335,7 +347,7 @@ impl Lights {
     /// air goes on changing.
     fn update(&mut self, dt: f32) -> bool {
         self.fade = (self.fade + dt / FADE).min(1.0);
-        self.time += dt;
+        self.time += dt as f64;
         let burning = |(w, f): (&Vec3, &f32)| *f > 0.0 && w.max_element() > 0.0;
         self.fade < 1.0
             || !self.air().is_clear()
@@ -346,7 +358,7 @@ impl Lights {
         let mut weights = self.steady();
         for (i, weight) in weights.iter_mut().enumerate() {
             // Waves that never line up look like a fire, and not like a pulse.
-            let t = self.time + 17.0 * i as f32;
+            let t = (self.time + 17.0 * i as f64) as f32;
             let waves = [(2.3, 0.4), (5.9, 0.3), (11.7, 0.2), (19.1, 0.1)];
             let wave: f32 = waves.iter().map(|(f, a)| a * (t * f + f).sin()).sum();
             *weight *= 1.0 + self.flicker[i] * wave;
@@ -506,8 +518,8 @@ fn load_places(options: &Options) -> Result<Vec<Place>, String> {
     }
 }
 
-/// Take away the doors that lead to no room, or to one without a door back.
-/// Returns what to say about them.
+/// Take away the doors that lead to no room, or to one without a door back, and
+/// tell the walkers about the others. Returns what to say about them.
 fn close_doors(places: &mut [Place]) -> Vec<String> {
     let mut notes = Vec::new();
     let known: Vec<(PathBuf, Vec<PathBuf>)> = places
@@ -519,6 +531,9 @@ fn close_doors(places: &mut [Place]) -> Vec<String> {
         .collect();
     for place in places {
         let folder = &place.folder;
+        // The new number of every door, by its old one. 0 is none.
+        let mut numbers = vec![0];
+        let mut kept = 0;
         place.room.doors.retain(|door| {
             let target = known.iter().find(|(to, _)| *to == door.to);
             let open = target.is_some_and(|(_, back)| back.contains(folder));
@@ -530,8 +545,14 @@ fn close_doors(places: &mut [Place]) -> Vec<String> {
                     target.map_or("", |_| ", because no door leads back")
                 ));
             }
+            kept += open as u8;
+            numbers.push(if open { kept } else { 0 });
             open
         });
+        for surface in place.room.surfaces.chunks_exact_mut(4) {
+            surface[3] = numbers[surface[3] as usize];
+        }
+        place.walker.map.doors.clone_from(&place.room.doors);
     }
     notes
 }
@@ -690,6 +711,19 @@ impl World {
         if self.passage.to.is_some() {
             return;
         }
+        // On the way through this door already: go on, instead of lining up
+        // with it again at every move of the mouse.
+        if let (
+            Some(Journey {
+                door: Some(door), ..
+            }),
+            Target::Door(wanted),
+        ) = (&self.journey, target)
+        {
+            if door == wanted {
+                return;
+            }
+        }
         let walker = &self.places[self.here].walker;
         self.journey = Journey::new(&walker.map, walker.body.at, target);
         if let Some(journey) = &self.journey {
@@ -748,7 +782,7 @@ impl World {
     /// Calls `draw` with what the current room looks like now.
     fn show<T>(&self, draw: impl FnOnce(&Frame) -> T) -> T {
         let place = self.place();
-        let time = place.lights.time;
+        let time = place.lights.time as f32;
         let pose = FigurePose {
             breath: (1.7 * time).sin(),
             ..place.walker.pose()
@@ -1137,9 +1171,9 @@ impl RoomApp {
         self.moving = self.world.step(wanted, elapsed);
         if self.world.here != before {
             view.window.set_title(&self.world.title());
-            // The mouse now points at something else.
             (self.pressed, self.aim) = (false, None);
         }
+        let entered = self.world.here != before;
 
         let gpu = &view.gpu;
         let frame = match gpu.surface.get_current_texture() {
@@ -1172,6 +1206,10 @@ impl RoomApp {
         frame.present();
         if self.moving || self.aim.is_some() {
             view.window.request_redraw();
+        }
+        if entered {
+            // The mouse now points at something else.
+            self.point();
         }
     }
 }
@@ -1495,6 +1533,52 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_spot_never_leads_out_of_the_room() {
+        // The floor goes on behind the door, at x = 2.
+        for from in [Vec2::ZERO, Vec2::new(1.65, 0.5), Vec2::new(1.95, 0.5)] {
+            for x in [1.8, 1.95, 2.0, 2.05, 2.3, 2.7, 5.0] {
+                for z in [-0.4, 0.1, 0.5, 0.9, 1.4] {
+                    let mut world = world();
+                    world.places[0].walker.appear(from, PI / 2.0);
+                    world.go(&Target::Spot(Vec2::new(x, z)));
+                    let end = (0..1800).find(|_| !world.step(Vec2::ZERO, STEP));
+                    assert!(end.is_some(), "never gets from {from} to {x},{z}");
+                    assert_eq!(world.here, 0, "from {from} to {x},{z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_button_held_on_a_door_leads_through_it() {
+        for start in [Vec2::new(-1.0, -1.0), Vec2::new(1.5, 1.0)] {
+            let mut world = world();
+            world.places[0].walker.appear(start, 0.0);
+            // The mouse is never quite still, and each move counts again.
+            let through = (0..600).find(|i| {
+                if i % 6 == 0 {
+                    world.go(&Target::Door(door("/b", 2.0)));
+                }
+                world.step(Vec2::ZERO, STEP);
+                world.here == 1
+            });
+            assert!(through.is_some(), "from {start}");
+        }
+        // Right in front of the door, the figure does not step back first.
+        let mut world = world();
+        world.places[0].walker.appear(Vec2::new(1.8, 0.6), PI / 2.0);
+        world.go(&Target::Door(door("/b", 2.0)));
+        while world.passage.to.is_none() {
+            let before = world.place().walker.body.at.x;
+            world.step(Vec2::ZERO, STEP);
+            assert!(world.place().walker.body.at.x >= before, "turns back");
+        }
+        // On the way through, clicks no longer count.
+        world.go(&Target::Spot(Vec2::ZERO));
+        assert!(world.journey.is_none_or(|j| j.end() != Vec2::ZERO));
+    }
+
+    #[test]
     fn a_key_takes_over_from_the_mouse() {
         let mut world = world();
         world.go(&Target::Spot(Vec2::new(1.5, 1.5)));
@@ -1538,6 +1622,24 @@ mod tests {
         assert!(notes[0].contains("/gone") && notes[1].contains("no door leads back"));
         let open = places.iter().map(|p| p.room.doors.len());
         assert_eq!(open.collect::<Vec<_>>(), [1, 1, 0]);
+    }
+
+    #[test]
+    fn a_closed_door_leaves_what_belongs_to_the_others_alone() {
+        let mut places = vec![
+            place("/a", vec![door("/gone", -2.0), door("/b", 2.0)]),
+            place("/b", vec![door("/a", -2.0)]),
+        ];
+        // Three pixels: nothing, the closed door's ladder, and a boat to /b.
+        let room = &mut places[0].room;
+        (room.width, room.depth) = (3, vec![0.5; 3]);
+        room.surfaces = [[1, 0, 0, 0], [2, 0, 0, 1], [3, 0, 0, 2]].concat();
+        close_doors(&mut places);
+        let world = World::new(places);
+        let at = |x: f32| world.target(Vec2::new(x, 0.0));
+        assert!(matches!(at(0.0), Some(Target::Spot(_))), "{:?}", at(0.0));
+        assert!(matches!(at(1.0), Some(Target::Spot(_))), "{:?}", at(1.0));
+        assert_eq!(at(2.0), Some(Target::Door(door("/b", 2.0))));
     }
 
     #[test]

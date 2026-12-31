@@ -1047,6 +1047,13 @@ fn light_in_air(p: vec3<f32>) -> vec3<f32> {
     return light;
 }
 
+// What the wind carries out of the box on one side comes in on the other, so it
+// never rains or snows through a wall.
+fn kept_in(p: vec3<f32>, low: vec3<f32>, size: vec3<f32>) -> vec3<f32> {
+    let at = fract((p.xz - low.xz) / max(size.xz, vec2<f32>(1e-3))) * size.xz;
+    return vec3<f32>(low.x + at.x, p.y, low.z + at.y);
+}
+
 @vertex
 fn vs_speck(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Speck {
     let fall = u.falls[instance / PER_FALL];
@@ -1089,6 +1096,7 @@ fn vs_speck(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
         let wind = vec3<f32>(0.07, 1.0, 0.03) + right * select(0.0, style.form.w, own);
         p.y = fall.high.y - fract(r.y + time * (6.5 + 2.0 * s.x) / size.y) * size.y;
         p += vec3<f32>(wind.x, 0.0, wind.z) * (p.y - fall.low.y);
+        p = kept_in(p, fall.low.xyz, size);
         up = normalize(wind);
         right = normalize(cross(forward, up) + vec3<f32>(1e-5, 0.0, 0.0));
         half = vec2<f32>(0.008, 0.10 + 0.10 * s.y);
@@ -1104,6 +1112,7 @@ fn vs_speck(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
         p.y = fall.high.y - fract(r.y + time * (0.45 + 0.4 * s.x) / size.y) * size.y;
         let sway = time * (0.5 + s.y) + r.x * 40.0;
         p += vec3<f32>(sin(sway), 0.0, cos(sway * 0.8)) * select(0.10, style.form.z, own);
+        p = kept_in(p, fall.low.xyz, size);
         half = vec2<f32>(0.013 + 0.017 * s.y * s.y);
         color = vec3<f32>(0.94, 0.97, 1.0) * exposed(light_in_air(p) * 1.8);
         alpha = 0.92;
@@ -1153,7 +1162,7 @@ fn vs_speck(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
         p = fall.low.xyz + fract(r + slow * time / size * 3.0) * size;
         p += 0.05 * sin(vec3<f32>(0.31, 0.23, 0.27) * time + r.zxy * 40.0);
         let beam = in_sunbeam(p);
-        if (beam < 0.02) {
+        if (beam < 0.02 || level_of(u.sun_light.rgb) <= 0.0) {
             return hidden();
         }
         half = vec2<f32>(0.006 + 0.006 * s.y);

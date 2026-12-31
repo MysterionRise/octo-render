@@ -1245,7 +1245,12 @@ mod tests {
         };
         let mut seen = vec![("plain", plain)];
         for look in &crate::look::LOOKS {
-            let picture = in_look(look, 0.0).unwrap();
+            // The strokes of light on the room would differ without a figure.
+            let figure_only = Look {
+                light: PLAIN.light,
+                ..*look
+            };
+            let picture = in_look(&figure_only, 0.0).unwrap();
             for (name, other) in &seen {
                 let share = difference(&picture, other);
                 assert!(share > 0.02, "{:?} is like {name}: {share}", look.styles);
@@ -1394,7 +1399,8 @@ mod tests {
             snow: 1.0,
             ..Default::default()
         };
-        // Both Cubists break the light into planes, only of another size.
+        // Both Cubists break the light into planes, only of another size. Rain
+        // and snow are seen in plain light, which is the same for all.
         for (what, room, air, least) in [
             ("light", &lit, Air::default(), 0.02),
             ("rain", &rainy, rain, 0.01),
@@ -1402,7 +1408,10 @@ mod tests {
         ] {
             let mut pictures = vec![];
             for style in PAINTERS.into_iter().chain(["loose-oil"]) {
-                let Some(picture) = empty_in_look(room, Look::of(style), air, 3.0) else {
+                let look = Look::of(style);
+                let light = if what == "light" { look } else { &PLAIN }.light;
+                let look = Look { light, ..*look };
+                let Some(picture) = empty_in_look(room, &look, air, 3.0) else {
                     return;
                 };
                 pictures.push((style, picture));
@@ -1790,6 +1799,50 @@ mod tests {
     }
 
     #[test]
+    fn no_painters_wind_blows_rain_or_snow_out_of_its_place() {
+        // As in the lounge, where it rains just outside the wall.
+        let space = Space {
+            low: Vec3::new(-1.0, -1.0, -2.0),
+            high: Vec3::new(0.0, 3.0, 0.0),
+        };
+        for (falling, air) in [(Falling::Rain, [1.0, 0.0]), (Falling::Snow, [0.0, 1.0])] {
+            let mut room = relit(None, None);
+            room.weather = vec![octo_asset::room::Weather { falling, space }];
+            let [rain, snow] = air;
+            for style in PAINTERS.into_iter().chain(["loose-oil"]) {
+                let look = Look {
+                    light: PLAIN.light,
+                    ..*Look::of(style)
+                };
+                let picture = |rain, snow| {
+                    let air = Air {
+                        rain,
+                        snow,
+                        ..Default::default()
+                    };
+                    empty_in_look(&room, &look, air, 3.0)
+                };
+                let Some(dry) = picture(0.0, 0.0) else {
+                    return;
+                };
+                let wet = picture(rain, snow).unwrap();
+                let marks: Vec<f32> = dry
+                    .iter()
+                    .zip(&wet)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, _)| column(i))
+                    .collect();
+                assert!(marks.len() > 50, "{style}: {} pixels", marks.len());
+                // Half a mark may stick out.
+                let outside = marks.iter().filter(|x| !(-1.13..0.13).contains(*x));
+                let outside = outside.count();
+                assert_eq!(outside, 0, "{falling:?} in {style}");
+            }
+        }
+    }
+
+    #[test]
     fn each_kind_of_weather_has_its_own_place() {
         let weather = |falling, low: [f32; 3], high: [f32; 3]| octo_asset::room::Weather {
             falling,
@@ -2030,6 +2083,14 @@ mod tests {
         };
         assert!(count(true) > 30, "{} specks in the sun", count(true));
         assert_eq!(count(false), 0);
+        // In a mood without the sun there is none to see, not even as dark dots.
+        let mut night = half_open();
+        for layer in &mut night.layers {
+            if layer.sun.is_some() {
+                layer.sun = Some(Vec3::ZERO);
+            }
+        }
+        assert!(with_air(&night, air).unwrap().iter().all(|v| *v == 0.0));
     }
 
     #[test]
