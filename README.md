@@ -302,6 +302,8 @@ The CPU renderer is the OpenGL-style reimplementation. The GPU viewer is intenti
 
 `octo-app --room` then puts a 3D figure in the painting. Painted objects hide it, its shadow falls on the paint in the painting's own shadow colours, and it is lit by the same sun.
 
+The kit also builds three furnished rooms that are painted evenly lit, so that the viewer can add the light: a lounge, a print shop and a glasshouse, joined by doors. Each has three moods with their own sun, lamps and weather, and eight painting styles to switch between. The paintings are not in the repository; the kit's README has the commands to make them.
+
 ![A 3D figure half-hidden behind a painted pillar](tools/painted-room/painted-room-viewer.jpg)
 
 ## Known Limitations

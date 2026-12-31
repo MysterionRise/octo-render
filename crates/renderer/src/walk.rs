@@ -1,10 +1,13 @@
 //! Where a figure can stand, worked out from the blockout geometry.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use glam::{Vec2, Vec3};
-use octo_asset::room::RoomCamera;
+use octo_asset::room::{Door, RoomCamera};
 use octo_core::Model;
+
+use crate::gait::SPEED;
 
 const CELL: f32 = 0.05;
 /// Obstacles lower than this can be stepped over.
@@ -12,6 +15,29 @@ const STEP: f32 = 0.15;
 /// Rooms larger than twice this, such as ones that stand on a wide ground
 /// plane, only get a map of the part the camera looks at. In metres.
 const REACH: f32 = 25.0;
+/// How gently the figure slows down in front of a wall, in metres per second
+/// each second.
+const EASE: f32 = 2.0;
+/// How far from a wall it begins to turn along it.
+const MARGIN: f32 = 0.45;
+/// The share of the way that has to lead along a wall for it to be followed.
+const ALONG: f32 = 0.4;
+/// The cells of a slanted wall are a staircase. This much of it counts as one
+/// wall, in metres of distance.
+const BLUR: f32 = 0.15;
+/// A route keeps this much further from everything than it has to, in metres,
+/// unless that makes it more than `DETOUR` times as long.
+const ROOM: f32 = 0.12;
+const DETOUR: f32 = 3.0;
+/// Routes are looked for on a grid of every so many cells.
+const STRIDE: usize = 2;
+/// They end this far from a door that they do not lead through, in metres, so
+/// that the figure is not carried out while it comes to a stop.
+const SILL: f32 = 0.12;
+/// Nor do they lead to anywhere closer behind it than this.
+const BEHIND: f32 = 1.0;
+/// The map knows how far everything is from each cell up to this distance.
+const FAR: f32 = 0.5;
 
 pub struct WalkMap {
     /// Height of the floor: the level with the most upward-facing area that
@@ -22,7 +48,12 @@ pub struct WalkMap {
     rows: usize,
     floor: Vec<bool>,
     blocked: Vec<bool>,
+    /// How far the middle of each cell is from the nearest one where nobody can
+    /// stand, or from the edge of the map; at most `FAR`.
+    clearance: Vec<f32>,
     radius: f32,
+    /// The doors of the room. No route leads out by one of them.
+    pub doors: Vec<Door>,
 }
 
 impl WalkMap {
@@ -69,7 +100,9 @@ impl WalkMap {
             rows: (size.y / CELL).ceil() as usize + 1,
             floor: Vec::new(),
             blocked: Vec::new(),
+            clearance: Vec::new(),
             radius,
+            doors: Vec::new(),
         };
         map.floor = vec![false; map.columns * map.rows];
         map.blocked = vec![false; map.columns * map.rows];
@@ -95,7 +128,45 @@ impl WalkMap {
             }
         }
         map.fill_solids(&triangles, height);
+        map.measure();
         map
+    }
+
+    /// Work out `clearance`.
+    fn measure(&mut self) {
+        let (columns, rows) = (self.columns as i32, self.rows as i32);
+        let taken = |x: i32, y: i32| {
+            let cell = (y * columns + x) as usize;
+            !self.floor[cell] || self.blocked[cell]
+        };
+        let inside = |x: i32, y: i32| (0..columns).contains(&x) && (0..rows).contains(&y);
+        let around = |x: i32, y: i32, reach: i32| {
+            let next = move |v| (-reach..=reach).map(move |u| (x + u, y + v));
+            (-reach..=reach).flat_map(next)
+        };
+        let edge = |at: i32, cells: i32| at.min(cells - 1 - at) as f32 + 0.5;
+        let mut found: Vec<f32> = (0..rows)
+            .flat_map(|y| (0..columns).map(move |x| edge(x, columns).min(edge(y, rows))))
+            .map(|cells| (cells * CELL).min(FAR))
+            .collect();
+        let reach = (FAR / CELL) as i32 + 1;
+        for (x, y) in (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))) {
+            if !taken(x, y) {
+                continue;
+            }
+            found[(y * columns + x) as usize] = 0.0;
+            // The nearest one to a free cell is always one that borders on it.
+            if !around(x, y, 1).any(|(u, v)| inside(u, v) && !taken(u, v)) {
+                continue;
+            }
+            for (u, v) in around(x, y, reach).filter(|(u, v)| inside(*u, *v)) {
+                let gap = Vec2::new((u - x).abs() as f32, (v - y).abs() as f32) - 0.5;
+                let distance = gap.max(Vec2::ZERO).length() * CELL;
+                let known = &mut found[(v * columns + u) as usize];
+                *known = known.min(distance);
+            }
+        }
+        self.clearance = found;
     }
 
     /// Block the cells inside closed objects, whose surfaces may be further
@@ -156,8 +227,23 @@ impl WalkMap {
 
     /// Whether the whole figure fits here: floor below it, nothing in the way.
     pub fn is_free(&self, at: Vec2) -> bool {
+        self.has_room(at, self.radius)
+    }
+
+    fn has_room(&self, at: Vec2, radius: f32) -> bool {
+        // From the middle of a cell to its corner, and a little.
+        const OFF: f32 = 0.708 * CELL + 1e-4;
+        match self.cell(at.x, at.y).map(|cell| self.clearance[cell]) {
+            None => false,
+            Some(clear) if clear >= radius + OFF => true,
+            Some(clear) if clear < FAR && clear + OFF < radius => false,
+            Some(_) => self.has_room_exactly(at, radius),
+        }
+    }
+
+    fn has_room_exactly(&self, at: Vec2, radius: f32) -> bool {
         let at = (at - self.origin) / CELL;
-        let radius = self.radius / CELL;
+        let radius = radius / CELL;
         let (low, high) = ((at - radius).floor(), (at + radius).floor());
         if low.min_element() < 0.0 || high.x >= self.columns as f32 || high.y >= self.rows as f32 {
             return false;
@@ -205,6 +291,269 @@ impl WalkMap {
             }
         }
         from
+    }
+
+    /// Where a figure at `at` goes when it wants to go in `direction`: the part
+    /// of it that leads into a wall fades out on the way there, so that the
+    /// figure has turned along the wall when it reaches it. That is `None`
+    /// straight at a wall and in a corner. The other number is the share of
+    /// its full speed at which it can still stop.
+    pub fn way(&self, at: Vec2, direction: Vec2) -> (Option<Vec2>, f32) {
+        let near = self.obstacles(at, self.radius + MARGIN);
+        // Which way, and how fast: it turns early, but only slows down late.
+        let (mut way, mut pace) = (direction, direction);
+        let mut first: Option<Vec2> = None;
+        // The nearest wall, and in a corner the other one.
+        for _ in 0..2 {
+            let others = near
+                .iter()
+                .filter(|(away, distance)| first.is_none_or(|n| away.dot(n) < 0.5 * distance));
+            let Some(closest) = others.clone().map(|o| o.1).min_by(f32::total_cmp) else {
+                break;
+            };
+            let normal = others
+                .map(|(away, distance)| *away * (closest + BLUR - distance).max(0.0))
+                .sum::<Vec2>()
+                .normalize_or_zero();
+            let gap = (closest - self.radius).max(0.0);
+            let most = (2.0 * EASE * gap).sqrt() / SPEED;
+            pace += normal * (-pace.dot(normal) - most).max(0.0);
+            let close = 1.0 - (gap / MARGIN).min(1.0);
+            way += normal * (-way.dot(normal)).max(0.0) * close;
+            first = Some(normal);
+        }
+        let along = way.length() >= ALONG;
+        (along.then_some(way), pace.length().min(1.0))
+    }
+
+    /// The way from every cell within `reach` where nobody can stand to `at`,
+    /// and its length.
+    fn obstacles(&self, at: Vec2, reach: f32) -> Vec<(Vec2, f32)> {
+        let at = (at - self.origin) / CELL;
+        let reach = reach / CELL;
+        let (low, high) = ((at - reach).floor(), (at + reach).floor());
+        let mut found = Vec::new();
+        for row in low.y as i32..=high.y as i32 {
+            for column in low.x as i32..=high.x as i32 {
+                let inside = (0..self.columns as i32).contains(&column)
+                    && (0..self.rows as i32).contains(&row);
+                if inside {
+                    let cell = row as usize * self.columns + column as usize;
+                    if self.floor[cell] && !self.blocked[cell] {
+                        continue;
+                    }
+                }
+                let corner = Vec2::new(column as f32, row as f32);
+                let away = at - at.clamp(corner, corner + 1.0);
+                if away.length() < reach {
+                    found.push((away * CELL, away.length() * CELL));
+                }
+            }
+        }
+        found
+    }
+
+    /// How hard it is to stand here: 1 with room to spare, more in a narrow
+    /// place, and `None` where the figure does not fit.
+    fn effort(&self, at: Vec2) -> Option<f32> {
+        if !self.is_free(at) {
+            None
+        } else if self.has_room(at, self.radius + ROOM) {
+            Some(1.0)
+        } else {
+            Some(DETOUR)
+        }
+    }
+
+    /// The effort of walking straight from `a` to `b`, if nothing is in the way.
+    fn straight(&self, a: Vec2, b: Vec2) -> Option<f32> {
+        let length = a.distance(b);
+        let steps = (length / (0.6 * CELL)).ceil().max(1.0) as usize;
+        let mut sum = 0.0;
+        for i in 0..steps {
+            sum += self.effort(a.lerp(b, (i as f32 + 0.5) / steps as f32))?;
+        }
+        Some(sum * length / steps as f32)
+    }
+
+    /// Whether the figure can walk straight from `a` to `b`.
+    pub fn is_clear(&self, a: Vec2, b: Vec2) -> bool {
+        self.straight(a, b).is_some()
+    }
+
+    /// Whether it can do that with room to spare on both sides.
+    pub fn is_easy(&self, a: Vec2, b: Vec2) -> bool {
+        let effort = self.straight(a, b);
+        effort.is_some_and(|e| e <= 1.001 * a.distance(b)) && self.is_free(b)
+    }
+
+    /// Whether the straight way from `a` to `b` leads out by a door, too close to
+    /// it, or into what lies right behind it.
+    pub fn leads_out(&self, a: Vec2, b: Vec2) -> bool {
+        self.doors.iter().any(|door| {
+            // Metres past the door, and to the side of it.
+            let seen = |p: Vec2| {
+                Vec2::new(
+                    (p - door.at).dot(door.out),
+                    (p - door.at).perp_dot(door.out),
+                )
+            };
+            let (a, b) = (seen(a), seen(b));
+            let side = door.width / 2.0 + SILL;
+            let (low, high) = (Vec2::new(-SILL, -side), Vec2::new(BEHIND, side));
+            if a.cmpgt(low).all() && a.cmplt(high).all() {
+                // Whoever stands there already can still go back in.
+                return b.x > a.x;
+            }
+            // Between which shares of the way it is in there.
+            let (mut enters, mut leaves) = (0.0_f32, 1.0_f32);
+            for axis in 0..2 {
+                let way = b[axis] - a[axis];
+                if way.abs() < 1e-6 {
+                    if a[axis] <= low[axis] || a[axis] >= high[axis] {
+                        return false;
+                    }
+                    continue;
+                }
+                let (one, other) = ((low[axis] - a[axis]) / way, (high[axis] - a[axis]) / way);
+                enters = enters.max(one.min(other));
+                leaves = leaves.min(one.max(other));
+            }
+            enters < leaves
+        })
+    }
+
+    /// The way from `from` to `to` around whatever is in between, as the points
+    /// to walk to one after the other. If nobody can get to `to` within this
+    /// room, it leads as close to it as possible. It is empty if the figure is
+    /// there already.
+    pub fn route(&self, from: Vec2, to: Vec2) -> Vec<Vec2> {
+        if self.is_easy(from, to) && !self.leads_out(from, to) {
+            return vec![to];
+        }
+        let (columns, rows) = (self.columns.div_ceil(STRIDE), self.rows.div_ceil(STRIDE));
+        let size = CELL * STRIDE as f32;
+        let point = |node: usize| {
+            let at = Vec2::new((node % columns) as f32, (node / columns) as f32);
+            self.origin + (at + 0.5) * size
+        };
+        // The figure stands between the nodes: begin at those it can go to.
+        let near = ((from - self.origin) / size).floor();
+        let mut cost = vec![f32::INFINITY; columns * rows];
+        let mut before = vec![usize::MAX; columns * rows];
+        let mut effort: Vec<Option<Option<f32>>> = vec![None; columns * rows];
+        let mut open = BinaryHeap::new();
+        // Whole numbers of a tenth of a millimetre have an order.
+        let rank = |cost: f32, at: Vec2| Reverse(((cost + at.distance(to)) * 1e4) as u64);
+        for row in near.y as i64 - 1..=near.y as i64 + 1 {
+            for column in near.x as i64 - 1..=near.x as i64 + 1 {
+                if (0..columns as i64).contains(&column) && (0..rows as i64).contains(&row) {
+                    let node = row as usize * columns + column as usize;
+                    let first = self.straight(from, point(node));
+                    if let Some(first) = first.filter(|_| !self.leads_out(from, point(node))) {
+                        cost[node] = first;
+                        open.push((rank(first, point(node)), node));
+                    }
+                }
+            }
+        }
+        // The node closest to the end; of several, the one with a short way.
+        let mut best: Option<(f32, usize)> = None;
+        let mut done = vec![false; columns * rows];
+        while let Some((_, node)) = open.pop() {
+            if std::mem::replace(&mut done[node], true) {
+                continue;
+            }
+            let at = point(node);
+            let left = at.distance(to);
+            let worth = left + 0.05 * cost[node];
+            if best.is_none_or(|(w, _)| worth < w) {
+                best = Some((worth, node));
+            }
+            if left < size && self.is_clear(at, to) && !self.leads_out(at, to) {
+                best = Some((0.0, node));
+                break;
+            }
+            let (column, row) = ((node % columns) as i64, (node / columns) as i64);
+            for (dx, dy) in [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ] {
+                let (x, y) = (column + dx, row + dy);
+                if !(0..columns as i64).contains(&x) || !(0..rows as i64).contains(&y) {
+                    continue;
+                }
+                let next = y as usize * columns + x as usize;
+                if done[next] {
+                    continue;
+                }
+                let there = point(next);
+                let Some(hard) = *effort[next].get_or_insert_with(|| self.effort(there)) else {
+                    continue;
+                };
+                // Between two free nodes there may still be a thin post.
+                if !self.is_free(at.midpoint(there)) || self.leads_out(at, there) {
+                    continue;
+                }
+                let through = cost[node] + hard * at.distance(there);
+                if through < cost[next] {
+                    cost[next] = through;
+                    before[next] = node;
+                    open.push((rank(through, there), next));
+                }
+            }
+        }
+        let Some((_, mut node)) = best else {
+            return Vec::new();
+        };
+        let mut points = Vec::new();
+        let last = point(node);
+        if self.is_free(to) && self.is_clear(last, to) && !self.leads_out(last, to) {
+            points.push(to);
+        }
+        while node != usize::MAX {
+            points.push(point(node));
+            node = before[node];
+        }
+        points.push(from);
+        points.reverse();
+        let mut route = self.shorten(&points);
+        if route.last().is_some_and(|end| end.distance(from) < 0.05) {
+            route.clear();
+        }
+        route
+    }
+
+    /// Leave out the points that only follow the grid. The first one is where
+    /// the figure stands, and is left out as well.
+    fn shorten(&self, points: &[Vec2]) -> Vec<Vec2> {
+        // The effort from the first point to each of them.
+        let mut sums = vec![0.0];
+        for pair in points.windows(2) {
+            let step = self.straight(pair[0], pair[1]);
+            sums.push(sums[sums.len() - 1] + step.unwrap_or(pair[0].distance(pair[1]) * DETOUR));
+        }
+        let mut short = Vec::new();
+        let mut here = 0;
+        while here + 1 < points.len() {
+            let easier = |next: &usize| {
+                let direct = self.straight(points[here], points[*next]);
+                direct.is_some_and(|d| d <= sums[*next] - sums[here] + 1e-3)
+                    && !self.leads_out(points[here], points[*next])
+            };
+            here = (here + 2..points.len())
+                .rev()
+                .find(easier)
+                .unwrap_or(here + 1);
+            short.push(points[here]);
+        }
+        short
     }
 
     /// The free spot nearest to `wanted`, or `None` if the room has none.
@@ -275,8 +624,10 @@ fn pieces(triangles: &[[Vec3; 3]], low: Vec2, high: Vec2) -> Vec<[Vec3; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gait::{Body, Gait};
     use glam::Mat4;
     use octo_core::FaceVertex;
+    use std::f32::consts::PI;
 
     fn camera(eye: Vec3, target: Vec3, orthographic: bool) -> RoomCamera {
         let forward = (target - eye).normalize();
@@ -453,6 +804,103 @@ mod tests {
     }
 
     #[test]
+    fn walls_neither_stop_the_legs_dead_nor_cross_them() {
+        // A box in the middle, and a slanted wall across a corner.
+        let mut model = room(1.0);
+        let (from, to) = ([-1.9, 0.0, -0.6], [-0.6, 0.0, -1.9]);
+        let raised = |[x, _, z]: [f32; 3]| [x, 2.0, z];
+        add_quad(&mut model, [from, to, raised(to), raised(from)]);
+        let map = map_of(&model);
+        let dt = 1.0 / 60.0;
+        let starts = [
+            (-1.0, 1.0),
+            (1.2, 1.0),
+            (1.0, -1.2),
+            (-0.8, 0.2),
+            (0.0, 1.5),
+        ];
+        for (x, y) in starts {
+            for eighth in 0..16 {
+                let direction = Vec2::from_angle(eighth as f32 * PI / 8.0);
+                let mut body = Body::new(map.nearest_free(Vec2::new(x, y)).unwrap(), 0.0);
+                let mut gait = Gait::new(body.at, 0.0);
+                for i in 0..240 {
+                    let before = body.velocity.length();
+                    body.walk(direction, Some(&map), dt);
+                    gait.update(body.at, body.velocity, body.heading, dt);
+                    let what = format!("from {x} {y}, way {eighth}, frame {i}");
+                    assert!(map.is_free(body.at), "into a wall {what}");
+                    let lost = before - body.velocity.length();
+                    assert!(lost < 0.31, "stops dead, {lost} m/s {what}");
+                    let at = Vec3::new(body.at.x, 0.0, body.at.y);
+                    let [left, right] = gait.pose(at, body.heading).feet;
+                    let gap = right.ankle.x - left.ankle.x;
+                    assert!(gap > 0.03, "feet {gap} apart {what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_figure_turns_along_a_wall_before_it_gets_there_and_not_back() {
+        let map = map_of(&only(flat(2.0, 0.0)));
+        let mut body = Body::new(Vec2::new(0.5, -1.5), PI / 4.0);
+        let mut reached = false;
+        for i in 0..300 {
+            body.walk(Vec2::ONE, Some(&map), 1.0 / 60.0);
+            // The figure can go as far as 1.8, and heading 0 is along the edge.
+            if !reached && body.at.x > 1.76 {
+                reached = true;
+                assert!(body.heading < 0.35, "heads for the edge: {body:?}");
+                assert!(body.velocity.x < 0.45, "bumps into the edge: {body:?}");
+            }
+            if reached {
+                assert!(body.heading.abs() < 0.4, "turns back, frame {i}: {body:?}");
+            }
+        }
+        assert!(body.at.min_element() > 1.65, "stops early: {body:?}");
+    }
+
+    #[test]
+    fn in_a_corner_the_figure_stops_for_good() {
+        let map = map_of(&only(flat(2.0, 0.0)));
+        for degrees in (5..90).step_by(5) {
+            let direction = Vec2::from_angle((degrees as f32).to_radians());
+            for start in [Vec2::ZERO, Vec2::new(1.2, 0.0), Vec2::new(0.3, 1.1)] {
+                let mut body = Body::new(start, 0.0);
+                let mut stood = false;
+                for i in 0..600 {
+                    body.walk(direction, Some(&map), 1.0 / 60.0);
+                    let still = i > 60 && body.velocity == Vec2::ZERO;
+                    let what = format!("at {degrees} degrees from {start}, frame {i}: {body:?}");
+                    assert!(still || !stood, "sets off again {what}");
+                    assert!(still || i < 420, "still walks {what}");
+                    stood = still;
+                }
+                // It does not follow a wall that it walks nearly straight at.
+                let short = body.at.min_element() < 1.6;
+                let diagonal = (30..=60).contains(&degrees);
+                assert!(!diagonal || !short, "stops short of the corner: {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_figure_goes_up_to_a_wall_and_stops_there() {
+        let map = map_of(&room(1.0));
+        let mut body = Body::new(Vec2::new(0.0, 1.8), PI);
+        for _ in 0..180 {
+            body.walk(Vec2::NEG_Y, Some(&map), 1.0 / 60.0);
+        }
+        // The box ends at 0.5, and the figure reaches 0.2 further.
+        assert!((0.7..0.8).contains(&body.at.y), "stops at {}", body.at);
+        assert_eq!(body.velocity, Vec2::ZERO);
+        let stood = body.clone();
+        body.walk(Vec2::NEG_Y, Some(&map), 1.0 / 60.0);
+        assert_eq!((body.at, body.heading), (stood.at, stood.heading));
+    }
+
+    #[test]
     fn the_top_of_a_ceiling_is_not_the_floor() {
         let mut model = only(flat(2.0, 0.0));
         add_quad(&mut model, flat(2.5, 3.0));
@@ -494,5 +942,87 @@ mod tests {
             assert!(!map.is_free(Vec2::new(300.0, 0.0)), "in the wall");
             assert!(!map.is_free(Vec2::ZERO), "far out of the picture");
         }
+    }
+
+    #[test]
+    fn the_quick_test_for_room_gives_the_same_answers_as_the_exact_one() {
+        // A box, a post and a slanted wall on a floor.
+        let mut model = room(1.0);
+        for [x0, z0, x1, z1] in [[-1.6, 1.0, -1.5, 1.0], [0.7, 1.9, 1.9, 0.8]] {
+            add_quad(
+                &mut model,
+                [[x0, 0.0, z0], [x1, 0.0, z1], [x1, 2.0, z1], [x0, 2.0, z0]],
+            );
+        }
+        let map = map_of(&model);
+        let mut answers = [0, 0];
+        for i in 0..20_000 {
+            // Spread evenly, and a little over the edges.
+            let spread = |step: f64| (i as f64 * step).fract() as f32 - 0.5;
+            let at = Vec2::new(spread(0.618_034), spread(0.754_878)) * 7.0;
+            for radius in [0.05, 0.2, 0.32, 0.47, 0.7] {
+                let quick = map.has_room(at, radius);
+                assert_eq!(quick, map.has_room_exactly(at, radius), "{at}, {radius}");
+                answers[quick as usize] += 1;
+            }
+        }
+        assert!(answers.iter().all(|n| *n > 10_000), "{answers:?}");
+    }
+
+    /// Every leg of a route is clear, and it ends near `end`.
+    fn check_route(map: &WalkMap, from: Vec2, to: Vec2, end: Vec2) -> f32 {
+        let route = map.route(from, to);
+        let mut at = from;
+        let mut length = 0.0;
+        for &next in &route {
+            assert!(map.is_clear(at, next), "blocked from {at} to {next}");
+            length += at.distance(next);
+            at = next;
+        }
+        assert!(at.distance(end) < 0.12, "{from} to {to} ends at {at}");
+        length
+    }
+
+    #[test]
+    fn a_route_leads_around_what_is_in_the_way() {
+        let map = map_of(&room(1.0));
+        let (left, right) = (Vec2::new(-1.5, 0.0), Vec2::new(1.5, 0.1));
+        let length = check_route(&map, left, right, right);
+        // Around the corners at 0.5 + 0.2 m, with some room to spare.
+        assert!((3.2..4.2).contains(&length), "{length} m");
+        assert!(map.route(left, right).len() <= 5, "follows the grid");
+        // On a clear way there is nothing but its end.
+        let ahead = Vec2::new(-1.5, 1.5);
+        assert_eq!(map.route(left, ahead), [ahead]);
+        assert!(map.route(left, left + 0.01).len() <= 1);
+    }
+
+    #[test]
+    fn a_route_to_something_solid_ends_next_to_it() {
+        let map = map_of(&room(1.0));
+        // On the near side of the box, and at the edge of the floor.
+        check_route(&map, Vec2::new(-1.5, 0.0), Vec2::ZERO, Vec2::new(-0.7, 0.0));
+        let outside = Vec2::new(5.0, 1.0);
+        check_route(&map, Vec2::new(1.5, 1.0), outside, Vec2::new(1.8, 1.0));
+    }
+
+    #[test]
+    fn a_route_does_not_lead_through_a_gap_that_is_too_narrow() {
+        // A wall across the floor with a gap at its end, for a figure 0.4 m wide.
+        let through = |gap: f32| {
+            let mut model = only(flat(2.0, 0.0));
+            for z in [-0.05, 0.05] {
+                let x = 2.0 - gap;
+                add_quad(
+                    &mut model,
+                    [[-2.0, 0.0, z], [x, 0.0, z], [x, 2.0, z], [-2.0, 2.0, z]],
+                );
+            }
+            let map = map_of(&model);
+            let (from, to) = (Vec2::new(-1.0, -1.0), Vec2::new(-1.0, 1.0));
+            map.route(from, to).last().unwrap().distance(to) < 0.1
+        };
+        assert!(through(0.6));
+        assert!(!through(0.3));
     }
 }

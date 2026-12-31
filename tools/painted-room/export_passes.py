@@ -25,6 +25,7 @@ Outputs, all at the render resolution with row 0 at the top:
     normals.png     world-space surface normals, (n * 0.5 + 0.5) * 255
     shadow.png      sun visibility: 255 lit, 0 in shadow or facing away
     ids.png         one flat colour per object; scene.json maps colours to names
+    materials.png   the same for materials
     edges.png       guide lines (object outlines and creases), black on transparent
     outlines.png    object outlines only, the mask the overlay check scores against
     blockout.obj    the blockout geometry, Y up (obj = blender x, z, -y)
@@ -43,6 +44,7 @@ import os
 import struct
 import sys
 import time
+import traceback
 import zlib
 
 import bpy
@@ -64,6 +66,16 @@ def script_args():
     if os.path.basename(sys.argv[0]).endswith(".py"):
         return sys.argv[1:]
     return []
+
+
+def run(main):
+    """Run a script's `main`. Blender ends with exit code 0 after an error in a
+    script, so say it here."""
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
 
 
 def parse_args(argv):
@@ -95,7 +107,15 @@ def parse_args(argv):
         metavar="PAINTING",
         help="compare a finished painting with the passes in --out; writes overlay.png",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--even",
+        action="store_true",
+        help="with --overlay: the painting should be evenly lit, without the sun's shadows",
+    )
+    args = parser.parse_args(argv)
+    if args.even and not args.overlay:
+        parser.error("--even only works with --overlay")
+    return args
 
 
 # --- PNG ----------------------------------------------------------------------
@@ -222,22 +242,29 @@ def add_cylinder(scene, name, centre, radius, height, mat, segments=32):
     return add_mesh(scene, name, vertices, faces, mat)
 
 
-def add_wall_with_doorway(scene, name, x_range, y_range, height, door_x, door_height, mat):
-    """A wall along X with a doorway cut through it, as one closed mesh.
+def add_wall(scene, name, along, across, height, openings, mat, axis="x"):
+    """A wall with rectangular holes cut through it, as one closed mesh.
+
+    The wall runs along X (or Y, with axis="y") over the range `along`, and is
+    as thick as the range `across`. Each opening is (from, to, bottom, top).
 
     Boxes butted together would look the same, but each one would get its own
     outline: guide lines, and pixels the overlay check scores, where the wall
     has no visible edge. Quads on a shared grid keep the mesh closed and safe
     for OBJ loaders that split polygons into fans.
     """
-    xs = (x_range[0], *door_x, x_range[1])
-    zs = (0.0, door_height, height)
-    vertices = [(x, y, z) for y in y_range for z in zs for x in xs]
+    us = sorted({*along, *(u for o in openings for u in o[:2])})
+    zs = sorted({0.0, height, *(z for o in openings for z in o[2:])})
+    vertices = [(u, t, z) for t in across for z in zs for u in us]
 
     def v(i, j, back):
-        return back * len(xs) * len(zs) + j * len(xs) + i
+        return back * len(us) * len(zs) + j * len(us) + i
 
-    cells = {(i, j) for i in range(3) for j in range(2)} - {(1, 0)}
+    def is_open(i, j):
+        u, z = (us[i] + us[i + 1]) / 2, (zs[j] + zs[j + 1]) / 2
+        return any(o[0] < u < o[1] and o[2] < z < o[3] for o in openings)
+
+    cells = {(i, j) for i in range(len(us) - 1) for j in range(len(zs) - 1) if not is_open(i, j)}
     faces = []
     for i, j in sorted(cells):
         corners = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
@@ -248,6 +275,10 @@ def add_wall_with_doorway(scene, name, x_range, y_range, height, door_x, door_he
             if neighbour not in cells:
                 a, b = corners[k], corners[(k + 1) % 4]
                 faces.append((v(*b, 0), v(*a, 0), v(*a, 1), v(*b, 1)))
+    if axis == "y":
+        # Swapping X and Y mirrors the wall, which turns its faces inside out.
+        vertices = [(t, u, z) for u, t, z in vertices]
+        faces = [tuple(reversed(f)) for f in faces]
     return add_mesh(scene, name, vertices, faces, mat)
 
 
@@ -267,7 +298,7 @@ def build_demo_room(scene):
 
     add_box(scene, "Floor", (0, 0, -0.05), (8, 8, 0.1), floor)
     # North wall (y = 4) with a 1.2 m doorway, 2.2 m high, between x = 0.5 and 1.7.
-    add_wall_with_doorway(scene, "WallNorth", (-4, 4), (4.0, 4.2), 3, (0.5, 1.7), 2.2, wall)
+    add_wall(scene, "WallNorth", (-4, 4), (4.0, 4.2), 3, [(0.5, 1.7, 0, 2.2)], wall)
     # West wall (x = -4).
     add_box(scene, "WallWest", (-4.1, 0.1, 1.5), (0.2, 8.2, 3), wall)
     # A pillar in the middle: the first 3D-character test hides behind it.
@@ -383,7 +414,8 @@ def cast_passes(scene, cam, sun, width, height):
     normal = np.zeros((height, width, 3), dtype=np.float32)
     lit = np.zeros((height, width), dtype=np.uint8)
     object_index = np.full((height, width), -1, dtype=np.int32)
-    names = {}
+    material_index = np.full((height, width), -1, dtype=np.int32)
+    names, materials, faces = {}, {}, {}
 
     ray_cast = scene.ray_cast
     for y in range(height):
@@ -399,7 +431,7 @@ def cast_passes(scene, cam, sun, width, height):
                 cos_angle = direction.dot(forward)
                 origin = eye + direction * (near / cos_angle)
                 reach = (far - near) / cos_angle
-            hit, location, n, _, obj, _ = ray_cast(depsgraph, origin, direction, distance=reach)
+            hit, location, n, face, obj, _ = ray_cast(depsgraph, origin, direction, distance=reach)
             if not hit:
                 continue
             if n.dot(direction) > 0:
@@ -408,10 +440,29 @@ def cast_passes(scene, cam, sun, width, height):
             normal[y, x] = n
             idx = names.setdefault(obj.name, len(names))
             object_index[y, x] = idx
+            if obj.name not in faces:
+                faces[obj.name] = face_materials(obj.evaluated_get(depsgraph), materials)
+            known = faces[obj.name]
+            # What geometry nodes make has more faces than the object itself.
+            material_index[y, x] = known[face] if face < len(known) else known[0]
             if n.dot(to_light) > 0:
-                blocked = ray_cast(depsgraph, location + n * bias, to_light)[0]
+                start = location + n * bias
+                while True:
+                    blocked, there, _, _, by, _ = ray_cast(depsgraph, start, to_light)
+                    if not blocked or not by.get("glass"):
+                        break
+                    start = there + to_light * bias
                 lit[y, x] = 0 if blocked else 255
-    return depth, normal, lit, object_index, list(names), to_light
+    return depth, normal, lit, object_index, list(names), material_index, list(materials), to_light
+
+
+def face_materials(obj, known):
+    """The number of the material of every face, by `known`, which it adds to."""
+    slots = [slot.material.name if slot.material else "" for slot in obj.material_slots] or [""]
+    numbers = [known.setdefault(name, len(known)) for name in slots]
+    # Curves and texts have no polygons, nor has a mesh saved in Edit Mode.
+    polygons = getattr(obj.data, "polygons", ())
+    return [numbers[min(p.material_index, len(numbers) - 1)] for p in polygons] or numbers[:1]
 
 
 # --- Derived images -------------------------------------------------------------
@@ -431,6 +482,14 @@ def id_colours(names):
         used.add(colour)
         colours[name] = colour
     return colours
+
+
+def write_materials(path, material_index, materials):
+    """Save which material is where. Returns the names by their colours."""
+    colours = id_colours(materials)
+    palette = np.array([colours[n] for n in materials] + [(0, 0, 0)], dtype=np.uint8)
+    write_png(path, palette[material_index])
+    return {"#%02x%02x%02x" % colours[n]: n for n in sorted(materials)}
 
 
 def outline_mask(depth, object_index):
@@ -562,10 +621,15 @@ def render_colour(scene, cam, path, samples):
 
 
 def export_obj(path):
+    """All geometry but the glass, which lets light through: an object with a
+    custom property called `glass`."""
+    # Every type of object: curves and collection instances are geometry too.
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(not obj.get("glass"))
     try:
         bpy.ops.wm.obj_export(
             filepath=os.path.abspath(path),
-            export_selected_objects=False,
+            export_selected_objects=True,
             export_materials=False,
             export_uv=False,
             forward_axis="NEGATIVE_Z",
@@ -599,13 +663,16 @@ def export(args):
 
     warn_viewport_render_differences(scene)
     started = time.time()
-    depth, normal, lit, object_index, names, to_light = cast_passes(
-        scene, cam, sun, args.width, args.height
-    )
+    passes = cast_passes(scene, cam, sun, args.width, args.height)
+    depth, normal, lit, object_index, names, material_index, materials, to_light = passes
     print(f"cast {args.width}x{args.height} rays in {time.time() - started:.1f} s")
     hit = np.isfinite(depth)
     if not hit.any():
         sys.exit("error: the camera sees no geometry")
+
+    # Written again last, so that an export that stops half-way cannot be used.
+    if os.path.exists(out("scene.json")):
+        os.remove(out("scene.json"))
 
     near, far = float(depth[hit].min()), float(depth[hit].max())
     span = max(far - near, 1e-6)
@@ -621,6 +688,7 @@ def export(args):
     colours = id_colours(names)
     palette = np.array([colours[n] for n in names] + [(0, 0, 0)], dtype=np.uint8)
     write_png(out("ids.png"), palette[object_index])  # index -1 picks the last entry
+    material_colours = write_materials(out("materials.png"), material_index, materials)
 
     outlines = outline_mask(depth, object_index)
     lines = outlines | crease_mask(normal, object_index)
@@ -698,6 +766,13 @@ def export(args):
             "file": "ids.png",
             "encoding": "8-bit RGB flat colour per object; (0, 0, 0) = no geometry.",
             "objects": {"#%02x%02x%02x" % colours[n]: n for n in sorted(names)},
+            # Foliage and the like, which the painting scripts give no outlines.
+            "fine": [n for n in sorted(names) if bpy.data.objects[n].get("fine")],
+        },
+        "materials": {
+            "file": "materials.png",
+            "encoding": "8-bit RGB flat colour per material; (0, 0, 0) = no geometry.",
+            "materials": material_colours,
         },
         "edges": {
             "file": "edges.png",
@@ -759,7 +834,11 @@ def overlay(args):
     if score - chance < 0.15:
         print("verdict: edges too soft or too busy to confirm alignment; check overlay.png by eye")
         return False
-    if shade is not None and shade > 0.80:
+    if args.even:
+        if shade is not None and shade < 0.85:
+            print("verdict: outlines line up, but the sun's shadows are painted in")
+            return False
+    elif shade is not None and shade > 0.80:
         print("verdict: outlines line up, but floor shadows are missing or fall elsewhere")
         return False
     print("verdict: lines up")
@@ -775,4 +854,5 @@ def main():
         export(args)
 
 
-main()
+if __name__ == "__main__":
+    run(main)
